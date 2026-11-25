@@ -24,4 +24,6 @@ Thumbs.db
 recordings/
 *.csv
 output/
-flight_trajectory_analysis.png
+
+eagle_flying.mp4
+*.log
