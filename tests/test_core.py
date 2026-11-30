@@ -3,6 +3,7 @@ import unittest
 
 from altamont import config
 from altamont.detection import compute_iou, pick_target, vote_label
+from altamont.risk import assess, closest_approach
 from altamont.kinematics import CurtailSwitch, FlightPath, compute_tortuosity, is_threat, time_to_collision
 from altamont.turbine import Turbine
 
@@ -117,6 +118,42 @@ class TestDetection(unittest.TestCase):
     def test_small_bird_never_protected(self):
         result = vote_label({}, bird((0, 0, 10, 10), "Other bird", False, 0.9))
         self.assertFalse(result["protected"])
+
+
+def flight_at(x, y, vx, vy, tortuosity=0.9):
+    dist = math.hypot(x - config.TURBINE_CENTER[0], y - config.TURBINE_CENTER[1])
+    return {"x": x, "y": y, "vx": vx, "vy": vy, "tortuosity": tortuosity,
+            "ttc": time_to_collision(x, y, vx, vy), "distance": dist}
+
+
+class TestRisk(unittest.TestCase):
+    def test_checks_match_threat_rule(self):
+        cx, cy = config.TURBINE_CENTER
+        cases = [flight_at(cx - 400, cy, 30, 0), flight_at(cx - 400, cy, -30, 0), flight_at(cx - 400, cy, 30, 0, 0.2),
+                 flight_at(cx - 900, cy, 10, 0), flight_at(cx, cy, 0, 0), flight_at(cx - 400, cy - 400, 30, 0)]
+        for protected in (True, False):
+            target = bird((0, 0, 10, 10), "Eagle" if protected else "Other bird", protected, 0.9)
+            for flight in cases:
+                result = assess(target, flight, False, 0.0)
+                all_pass = all(c["passed"] for c in result["checks"])
+                self.assertEqual(all_pass, is_threat(protected, flight))
+
+    def test_closest_approach(self):
+        cx, cy = config.TURBINE_CENTER
+        miss, t = closest_approach(cx - 500, cy - 300, 50, 0)
+        self.assertAlmostEqual(miss, 300)
+        self.assertAlmostEqual(t, 10)
+
+    def test_levels(self):
+        cx, cy = config.TURBINE_CENTER
+        self.assertEqual(assess(None, None, False, 0.0)["level"], "clear")
+        self.assertEqual(assess(None, None, True, 3.0)["level"], "danger")
+        small = bird((0, 0, 10, 10), "Other bird", False, 0.9)
+        self.assertEqual(assess(small, flight_at(cx - 400, cy, 30, 0), False, 0.0)["level"], "low")
+        eagle = bird((0, 0, 10, 10))
+        result = assess(eagle, flight_at(cx - 400, cy, 30, 0), False, 0.0)
+        self.assertEqual(result["level"], "watch")
+        self.assertIsNotNone(result["impact"])
 
 
 class TestTurbine(unittest.TestCase):

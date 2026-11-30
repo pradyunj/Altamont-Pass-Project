@@ -5,10 +5,11 @@ import cv2
 from altamont import config
 from altamont.detection import BirdTracker, bbox_center
 from altamont.kinematics import CurtailSwitch, FlightPath, is_threat
+from altamont.risk import assess
 from altamont.turbine import Turbine
 
 CSV_COLUMNS = ["frame", "time_s", "object", "conf", "x", "y", "vx", "vy",
-               "tortuosity", "ttc_s", "curtailing", "pitch_deg", "rpm", "process_ms"]
+               "tortuosity", "ttc_s", "risk", "curtailing", "pitch_deg", "rpm", "process_ms"]
 
 
 def open_video(source: str):
@@ -44,6 +45,7 @@ class Monitor:
         self.target = None
         self.flight = None
         self.curtailing = False
+        self.assessment = assess(None, None, False, 0.0)
 
     def step(self, frame, dt: float):
         self.target = self.birds.update(frame)
@@ -58,6 +60,7 @@ class Monitor:
             threat = is_threat(self.target["protected"], self.flight)
 
         self.curtailing = self.switch.update(threat, dt)
+        self.assessment = assess(self.target, self.flight, self.curtailing, self.switch.hold_left)
         self.turbine.set_feathered(self.curtailing)
         self.turbine.step(dt)
 
@@ -79,5 +82,5 @@ class Monitor:
             ttc = "inf" if math.isinf(f["ttc"]) else round(f["ttc"], 2)
             row += [round(f["x"], 1), round(f["y"], 1), round(f["vx"], 1), round(f["vy"], 1), round(f["tortuosity"], 3), ttc]
 
-        row += [int(self.curtailing), round(self.turbine.pitch, 2), round(self.turbine.rpm, 2), round(process_ms, 2)]
+        row += [round(self.assessment["risk"], 2), int(self.curtailing), round(self.turbine.pitch, 2), round(self.turbine.rpm, 2), round(process_ms, 2)]
         return row
