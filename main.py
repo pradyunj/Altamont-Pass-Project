@@ -1,6 +1,7 @@
 import argparse
 import csv
 import os
+import sys
 import time
 from datetime import datetime
 
@@ -13,6 +14,7 @@ from altamont.pipeline import CSV_COLUMNS, Monitor, open_video, resize_frame, vi
 from altamont.turbine import SerialLink
 
 results_dir = os.path.join("experiments", "results")
+WINDOW_NAME = "Altamont Pass"
 
 
 def get_args():
@@ -25,7 +27,51 @@ def get_args():
     parser.add_argument("--log", help="where to save the telemetry CSV")
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--headless", action="store_true", help="don't open a window")
+    parser.add_argument("--turbine", type=int, nargs=3, metavar=("X", "Y", "RADIUS"), help="hub position and blade length in pixels")
+    parser.add_argument("--pick-turbine", action="store_true", help="click the hub, then a blade tip, on the first frame")
+    parser.add_argument("--ui-scale", type=int, default=2 if sys.platform == "darwin" else 1, help="2 for sharp text on Retina/HiDPI screens")
     return parser.parse_args()
+
+
+def pick_turbine(frame):
+    clicks = []
+
+    def on_click(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and len(clicks) < 2:
+            clicks.append((x, y))
+
+    window = "Click the hub, then a blade tip (Esc to skip)"
+    cv2.namedWindow(window)
+    cv2.setMouseCallback(window, on_click)
+    while len(clicks) < 2:
+        shown = frame.copy()
+        for point in clicks:
+            cv2.circle(shown, point, 6, (0, 0, 255), -1)
+        cv2.imshow(window, shown)
+        if cv2.waitKey(20) & 0xFF == 27:
+            break
+    cv2.destroyWindow(window)
+
+    if len(clicks) < 2:
+        return None
+    (hx, hy), (tx, ty) = clicks
+    return hx, hy, int(((tx - hx) ** 2 + (ty - hy) ** 2) ** 0.5)
+
+
+def set_turbine(args, cap) -> bool:
+    turbine = args.turbine
+    if args.pick_turbine:
+        ret, frame = cap.read()
+        if ret:
+            turbine = pick_turbine(resize_frame(frame))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+    if turbine is None:
+        return False
+    config.TURBINE_CENTER = (turbine[0], turbine[1])
+    config.ROTOR_RADIUS_PX = max(10, turbine[2])
+    print(f"Turbine hub at {config.TURBINE_CENTER}, blade length {config.ROTOR_RADIUS_PX} px")
+    return True
 
 
 def process_video(args) -> None:
@@ -41,10 +87,15 @@ def process_video(args) -> None:
     fps = video_fps(cap)
     dt = 1 / fps
 
+    calibrated = set_turbine(args, cap)
     model, is_coco = load_model(args.model)
     serial = SerialLink(args.serial) if args.serial else None
     monitor = Monitor(model, is_coco, args.every, args.tracker, serial)
-    dashboard = None if args.headless else Dashboard()
+    dashboard = None
+    if not args.headless:
+        dashboard = Dashboard(calibrated, args.ui_scale)
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        cv2.resizeWindow(WINDOW_NAME, dashboard.width, config.FRAME_HEIGHT)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     csv_path = args.log or os.path.join(results_dir, f"{timestamp}_telemetry.csv")
@@ -78,7 +129,7 @@ def process_video(args) -> None:
             csv_writer.writerow(monitor.csv_row(frame_num, time_s, process_ms))
 
             if dashboard is not None:
-                cv2.imshow("Altamont Pass", dashboard.draw(frame, loop_fps, mode, monitor, dt))
+                cv2.imshow(WINDOW_NAME, dashboard.draw(frame, loop_fps, mode, monitor, dt))
 
                 next_frame_time += dt
                 wait_ms = 1 if is_live else max(1, int((next_frame_time - time.perf_counter()) * 1000))
