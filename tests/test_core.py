@@ -144,6 +144,30 @@ class TestRisk(unittest.TestCase):
         self.assertAlmostEqual(miss, 300)
         self.assertAlmostEqual(t, 10)
 
+    def test_identified_label_beats_unidentified(self):
+        votes = {}
+        box = (0, 0, 10, 10)
+        for _ in range(3):
+            vote_label(votes, bird(box, "Unidentified bird", True, 0.9))
+        result = vote_label(votes, bird(box, "Eagle", True, 0.4))
+        self.assertEqual(result["name"], "Eagle")
+
+    def test_unidentified_bird_explained(self):
+        cx, cy = config.TURBINE_CENTER
+        far = bird((0, 0, 10, 10), "Unidentified bird", True, 0.8)
+        far["confirmed"] = True
+        result = assess(far, flight_at(cx - 400, cy, 10, 0), False, 0.0)
+        self.assertEqual(result["checks"][1]["value"], "too far to identify")
+
+    def test_unconfirmed_bird_cannot_trigger(self):
+        votes = {}
+        first = vote_label(votes, bird((0, 0, 10, 10)))
+        self.assertFalse(first["confirmed"])
+        self.assertTrue(vote_label(votes, bird((0, 0, 10, 10)))["confirmed"])
+        cx, cy = config.TURBINE_CENTER
+        result = assess(first, flight_at(cx - 300, cy, 60, 0), False, 0.0)
+        self.assertFalse(all(c["passed"] for c in result["checks"]))
+
     def test_levels(self):
         cx, cy = config.TURBINE_CENTER
         self.assertEqual(assess(None, None, False, 0.0)["level"], "clear")

@@ -148,7 +148,7 @@ def brake_test(timestamp):
 def main():
     parser = argparse.ArgumentParser(description="Measure pipeline speed and simulate turbine braking")
     parser.add_argument("video", nargs="?", help="video to time the pipeline on (leave out to only run the brake sim)")
-    parser.add_argument("--model", default=config.MODEL_PATH)
+    parser.add_argument("--model")
     parser.add_argument("--every", type=int, nargs="+", default=[1, 2, 5, 10])
     parser.add_argument("--trackers", nargs="+")
     parser.add_argument("--frames", type=int, default=300)

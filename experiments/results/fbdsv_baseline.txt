@@ -1,0 +1,16 @@
+
+4715 frames: 3892 with birds, 823 without
+
+Birds found, by size in the original video:
+  tiny  (<16 px)         0 /   712  (0.0%)
+  small (16-32 px)       0 /  2005  (0.0%)
+  medium (32-64 px)      1 /  1222  (0.1%)
+  large (64+ px)        18 /   388  (4.6%)
+  all                   19 /  4327  (0.4%)
+
+False alarms (detections that match no real bird):
+  total 419, by label: {'Eagle': 65, 'Other bird': 78, 'Vulture': 276}
+  bird-free frames with any false alarm: 38 / 823 (4.6%)
+  false eagle calls per 1,000 frames: 13.8
+
+Saved 414 frames with false alarms to datasets/fbd_sv/baseline_val_mistakes.txt

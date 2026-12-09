@@ -35,7 +35,9 @@ def threat_checks(target: dict, flight: dict) -> list:
     soon = inside or flight["ttc"] <= config.TTC_CRITICAL_S
     steady = inside or flight["tortuosity"] >= config.TORTUOSITY_THRESHOLD
 
-    if not target["protected"]:
+    if target["name"] == config.UNIDENTIFIED_BIRD[0]:
+        species = "too far to identify"
+    elif not target["protected"]:
         species = "not protected"
     elif target["name"] in config.LOOKALIKES:
         species = "maybe an eagle"
@@ -50,7 +52,9 @@ def threat_checks(target: dict, flight: dict) -> list:
         miss, _ = closest_approach(flight["x"], flight["y"], flight["vx"], flight["vy"])
         path, timing = f"misses by {miss - config.ROTOR_RADIUS_PX:.0f} px", "never"
 
+    confirmed = target.get("confirmed", True)
     return [
+        make_check("Seen more than once", confirmed, "confirmed" if confirmed else "checking"),
         make_check("Protected species", target["protected"], species),
         make_check("Path crosses the blades", crosses, path),
         make_check(f"Arrives within {config.TTC_CRITICAL_S:.0f} s", soon, timing),
@@ -105,9 +109,13 @@ def assess(target, flight, curtailing: bool, hold_left: float) -> dict:
     else:
         result["level"] = WATCH
         result["headline"] = f"Watching {name.lower()}" if name not in config.LOOKALIKES else "Watching bird"
-        crosses, soon, steady = (c["passed"] for c in result["checks"][1:])
-        if name in config.LOOKALIKES:
+        confirmed, _, crosses, soon, steady = (c["passed"] for c in result["checks"])
+        if not confirmed:
+            result["detail"] = "Just appeared. Waiting for a second look before acting."
+        elif name in config.LOOKALIKES:
             result["detail"] = "Not sure yet if it's an eagle. Treating it as one."
+        elif name == config.UNIDENTIFIED_BIRD[0]:
+            result["detail"] = "Too far to identify. Treating it as a possible eagle."
         elif not crosses:
             result["detail"] = "Its path misses the blades. No action needed."
         elif not soon:

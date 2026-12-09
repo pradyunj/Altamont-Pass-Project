@@ -1,20 +1,81 @@
+import os
+
 import cv2
 from ultralytics import YOLO
 
 from altamont import config
+from altamont.motion import MotionGate
 
 
-def load_model(model_path: str = config.MODEL_PATH):
+class TwoStageModel:
+    """A one-class bird detector followed by a species classifier on each bird that is big enough to identify."""
+
+    def __init__(self, detector_path: str, classifier_path: str):
+        self.detector = YOLO(detector_path)
+        self.classifier = YOLO(classifier_path)
+        self.names = dict(config.TAXONOMY)
+
+    def predict(self, source, verbose=False):
+        return self.detector.predict(source=source, verbose=verbose, imgsz=config.DETECTOR_SIZE, conf=config.DETECTOR_CONFIDENCE)
+
+
+def load_model(model_path: str = None):
+    if model_path is None:
+        if os.path.exists(config.DETECTOR_PATH) and os.path.exists(config.CLASSIFIER_PATH):
+            return TwoStageModel(config.DETECTOR_PATH, config.CLASSIFIER_PATH), False
+        model_path = config.MODEL_PATH
     model = YOLO(model_path)
     is_coco = model.names.get(config.COCO_BIRD_CLASS) == "bird"
     return model, is_coco
 
 
+def square_crop(frame, x1, y1, x2, y2, pad: float = 0.15):
+    side = max(x2 - x1, y2 - y1) * (1 + pad)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    height, width = frame.shape[:2]
+    a, b = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    c, d = int(min(width, cx + side / 2)), int(min(height, cy + side / 2))
+    return frame[b:d, a:c]
+
+
+def identify(classifier, frame, boxes) -> list:
+    species = [config.UNIDENTIFIED_BIRD + (0.0,)] * len(boxes)
+    big = [i for i, (x1, y1, x2, y2) in enumerate(boxes) if max(x2 - x1, y2 - y1) >= config.MIN_IDENTIFY_PX]
+    if not big:
+        return species
+
+    crops = [square_crop(frame, *boxes[i]) for i in big]
+    results = classifier.predict(source=crops, verbose=False, imgsz=224)
+    for i, result in zip(big, results):
+        top, top_conf = int(result.probs.top1), float(result.probs.top1conf)
+        cls = config.CLASSIFIER_FOLDERS.get(classifier.names[top])
+        if cls is not None and top_conf >= config.SPECIES_MIN_CONFIDENCE:
+            species[i] = config.TAXONOMY[cls] + (top_conf,)
+    return species
+
+
+def find_birds_two_stage(model: TwoStageModel, frame) -> list:
+    boxes = model.predict(frame)[0].boxes
+    if len(boxes) == 0:
+        return []
+    xyxy = boxes.xyxy.cpu().numpy().astype(int)
+    confs = boxes.conf.cpu().numpy()
+    species = identify(model.classifier, frame, xyxy)
+
+    birds = []
+    for (x1, y1, x2, y2), conf, (name, protected, species_conf) in zip(xyxy, confs, species):
+        birds.append({"bbox": (x1, y1, x2 - x1, y2 - y1), "name": name, "protected": protected,
+                      "conf": float(conf), "species_conf": species_conf})
+    return birds
+
+
 def find_birds(model, is_coco: bool, frame) -> list:
+    if isinstance(model, TwoStageModel):
+        return find_birds_two_stage(model, frame)
     if is_coco:
-        results = model.predict(source=frame, verbose=False, conf=config.CONFIDENCE_THRESHOLD, classes=[config.COCO_BIRD_CLASS])
+        results = model.predict(source=frame, verbose=False, imgsz=config.INFERENCE_SIZE, conf=config.CONFIDENCE_THRESHOLD, classes=[config.COCO_BIRD_CLASS])
     else:
-        results = model.predict(source=frame, verbose=False, conf=min(config.CLASS_CONFIDENCE.values()))
+        results = model.predict(source=frame, verbose=False, imgsz=config.INFERENCE_SIZE, conf=min(config.CLASS_CONFIDENCE.values()))
 
     boxes = results[0].boxes
     if len(boxes) == 0:
@@ -34,6 +95,20 @@ def find_birds(model, is_coco: bool, frame) -> list:
             continue
         birds.append({"bbox": (x1, y1, x2 - x1, y2 - y1), "name": name, "protected": protected, "conf": float(conf)})
     return birds
+
+
+def outside_ignore_regions(birds: list, regions=None) -> list:
+    """Drop detections centred inside a region set to be ignored for this camera (clock overlay, logo, mast)."""
+    regions = config.IGNORE_REGIONS if regions is None else regions
+    if not regions:
+        return birds
+    kept = []
+    for bird in birds:
+        x, y, w, h = bird["bbox"]
+        cx, cy = x + w / 2, y + h / 2
+        if not any(rx <= cx < rx + rw and ry <= cy < ry + rh for rx, ry, rw, rh in regions):
+            kept.append(bird)
+    return kept
 
 
 def compute_iou(box_a, box_b) -> float:
@@ -70,15 +145,17 @@ def vote_label(votes: dict, bird: dict) -> dict:
     votes[name]["score"] += bird["conf"]
     votes[name]["checks"] += 1
 
-    winner = max(votes, key=lambda n: votes[n]["score"])
+    identified = [n for n in votes if n != config.UNIDENTIFIED_BIRD[0]]
+    winner = max(identified or list(votes), key=lambda n: votes[n]["score"])
     protected = votes[winner]["protected"]
 
-    settled = sum(v["checks"] for v in votes.values()) >= config.LABEL_SETTLE_CHECKS
+    checks = sum(v["checks"] for v in votes.values())
+    settled = checks >= config.LABEL_SETTLE_CHECKS
     if not settled:
         if winner in config.LOOKALIKES or any(v["protected"] for v in votes.values()):
             protected = True
 
-    return {**bird, "name": winner, "protected": protected}
+    return {**bird, "name": winner, "protected": protected, "confirmed": checks >= config.CONFIRM_CHECKS}
 
 
 def create_tracker(name: str):
@@ -114,8 +191,11 @@ class BirdTracker:
         self.target = None
         self.votes = {}
         self.frames_since_yolo = 0
+        self.motion = MotionGate() if config.MOTION_CHECK else None
 
     def update(self, frame):
+        if self.motion is not None:
+            self.motion.update(frame)
         if self.target is None or self.frames_since_yolo >= self.every_n - 1:
             self.run_yolo(frame)
         else:
@@ -125,7 +205,10 @@ class BirdTracker:
     def run_yolo(self, frame):
         self.frames_since_yolo = 0
         last_bbox = self.target["bbox"] if self.target else None
-        chosen = pick_target(find_birds(self.model, self.is_coco, frame), last_bbox)
+        birds = outside_ignore_regions(find_birds(self.model, self.is_coco, frame))
+        if self.motion is not None:
+            birds = self.motion.keep(birds)
+        chosen = pick_target(birds, last_bbox)
 
         if chosen is None:
             if self.target is not None:

@@ -57,7 +57,8 @@ class Monitor:
         else:
             cx, cy = bbox_center(self.target["bbox"])
             self.flight = self.path.update(cx, cy, dt)
-            threat = is_threat(self.target["protected"], self.flight)
+            confirmed = self.target.get("confirmed", True)
+            threat = confirmed and is_threat(self.target["protected"], self.flight)
 
         self.curtailing = self.switch.update(threat, dt)
         self.assessment = assess(self.target, self.flight, self.curtailing, self.switch.hold_left)

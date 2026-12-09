@@ -1,0 +1,5 @@
+{
+  "_note": "Per-camera regions to ignore, as an installer would draw them from one frame: (x, y, width, height) in the 1280x720 frame. bird_32 and bird_33 are the same camera, with a date/time overlay top left. Drawn from frame 0 of each video; no thresholds were tuned.",
+  "bird_32": [[20, 8, 390, 50]],
+  "bird_33": [[20, 8, 390, 50]]
+}

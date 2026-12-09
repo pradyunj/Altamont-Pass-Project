@@ -1,0 +1,13 @@
+4715 frames from 83 videos
+
+Birds found, by size:
+  tiny  (<16 px)       480 /   712  (67.4%)
+  small (16-32 px)    1153 /  2005  (57.5%)
+  medium (32-64 px)    721 /  1222  (59.0%)
+  large (64+ px)       208 /   388  (53.6%)
+  all                 2562 /  4327  (59.2%)
+
+False alarms: 819788 (173.87 per frame)
+  bird-free frames with any false alarm: 772 / 823 (93.8%)
+Speed: 13.4 ms per frame
+Note: motion detection can't tell a bird from a moving leaf, blade or cloud, and can't name the species.

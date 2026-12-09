@@ -1,0 +1,38 @@
+Motion-check tuning on datasets/fbd_sv/images/val_motion: 40 videos, 2641 frames
+Rule, fixed before looking at results: of all settings that lose at most 2 points of recall against the AI alone, pick the one with the fewest false alarms per frame. Ties go to the smaller min share.
+
+AI alone: recall 83.6%, false alarms per frame 0.314
+
+  var  min share   recall   loss  false/fr    cut
+   16      0.001    83.2%    0.4     0.309     2%
+   16      0.002    83.0%    0.6     0.306     2%
+   16      0.005    82.2%    1.4     0.304     3%
+   16       0.01    81.3%    2.3     0.299     5%
+   16       0.02    76.8%    6.8     0.282    10%
+   16       0.05    61.5%   22.2     0.239    24%
+   24      0.001    82.5%    1.1     0.303     4%
+   24      0.002    82.0%    1.6     0.302     4%
+   24      0.005    80.7%    2.9     0.297     5%
+   24       0.01    77.1%    6.5     0.282    10%
+   24       0.02    68.9%   14.7     0.263    16%
+   24       0.05    53.5%   30.1     0.207    34%
+   32      0.001    81.8%    1.8     0.301     4%
+   32      0.002    81.3%    2.4     0.297     5%
+   32      0.005    78.3%    5.4     0.287     9%
+   32       0.01    72.5%   11.1     0.273    13%
+   32       0.02    63.9%   19.7     0.237    25%
+   32       0.05    49.4%   34.3     0.191    39%
+   48      0.001    80.2%    3.5     0.291     7%
+   48      0.002    78.7%    5.0     0.287     9%
+   48      0.005    73.9%    9.8     0.272    13%
+   48       0.01    66.5%   17.1     0.243    23%
+   48       0.02    57.7%   26.0     0.209    34%
+   48       0.05    44.9%   38.8     0.149    52%
+   64      0.001    78.4%    5.2     0.285     9%
+   64      0.002    76.7%    6.9     0.278    11%
+   64      0.005    70.4%   13.2     0.250    20%
+   64       0.01    61.7%   21.9     0.224    29%
+   64       0.02    54.1%   29.5     0.201    36%
+   64       0.05    42.0%   41.6     0.119    62%
+
+Chosen: MOTION_VAR_THRESHOLD = 32, MOTION_MIN_SHARE = 0.001 (recall loss 1.8 points, false alarms cut 4% on the tuning videos)

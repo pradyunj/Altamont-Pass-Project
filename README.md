@@ -6,19 +6,22 @@ Golden eagles are regularly killed by turbine blades at Altamont Pass in Califor
 
 ## How it works
 
-Every video frame goes through five steps:
+Every video frame goes through these steps:
 
-1. **Find the bird.** A YOLOv8 model trained on bird photos looks for birds and labels each one as *Eagle*, *Vulture*, *Raven / Hawk* or *Other bird*. To save time it runs every 5th frame, and a lightweight tracker follows the bird in between.
-2. **Settle on a species.** Each look at the bird adds a vote. The label shown is the one with the most votes, so it doesn't flicker between species. A bird that might be an eagle (a hawk or vulture lookalike) is treated as protected until it has been seen 3 times.
-3. **Work out where it's going.** A Kalman filter smooths the bird's position and estimates its speed and direction.
-4. **Decide if it's a threat.** The turbine slows only when all four of these are true:
+1. **Find the bird.** A small detector model finds anything that looks like a bird, down to a few pixels across. To save time it runs every 5th frame, and a lightweight tracker follows the bird in between.
+2. **Check it's moving.** Birds that can hit a blade are flying. Detections that stand still, such as tree trunks or poles, are dropped. Parts of the picture set to be ignored for that camera (`IGNORE_REGIONS` in `altamont/config.py`, such as an on-screen clock) are dropped too.
+3. **Identify the species.** A second model looks at a close crop of each bird at least 32 pixels across and labels it *Eagle*, *Vulture*, *Raven / Hawk* or *Other bird*. Smaller birds are *Unidentified bird* and treated as a possible eagle, to be safe.
+4. **Settle on a species.** Each look at the bird adds a vote. The label shown is the one with the most votes, so it doesn't flicker between species. A bird that might be an eagle (a hawk or vulture lookalike) is treated as protected until it has been seen 3 times.
+5. **Work out where it's going.** A Kalman filter smooths the bird's position and estimates its speed and direction.
+6. **Decide if it's a threat.** The turbine slows only when all five of these are true:
+   - the bird has been seen in at least 2 detector checks, so one stray detection can't trigger it
    - it is a protected species
    - its path crosses the blades
    - it will get there within 15 seconds
    - it is flying fairly straight, not circling
 
    A bird already inside the blade area always counts as a threat.
-5. **Slow the turbine.** The blades turn edge-on to the wind ("feathering"), and stay that way for at least 5 seconds after the last threat. The turbine is simulated, but the blade angle can also be sent to a microcontroller over a serial cable.
+7. **Slow the turbine.** The blades turn edge-on to the wind ("feathering"), and stay that way for at least 5 seconds after the last threat. The turbine is simulated, but the blade angle can also be sent to a microcontroller over a serial cable.
 
 ## Quick start
 
@@ -29,7 +32,13 @@ python -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-The trained model `models/raptors.pt` is not stored in git (model files are too large). Copy it into `models/` from the team's shared storage, or train your own (see [Training](#training)).
+The trained models are not stored in git (model files are too large). Copy these into `models/` from the team's shared storage, or train your own (see [Training](#training)):
+
+| File | What it is |
+|---|---|
+| `models/bird_detector.pt` | finds birds (one class, "bird") |
+| `models/species_classifier.pt` | names the species of each bird found |
+| `models/raptors.pt` | the older single model, used only if the two files above are missing |
 
 Run the monitor on a video:
 
@@ -71,61 +80,77 @@ On macOS, run it from the Terminal app the first time so macOS can ask for camer
 
 - **Status:** *All clear*, *Bird spotted*, *Watching eagle* or *Slowing turbine*.
 - **Collision risk:** a 0–100% score, plus a chart of the last 20 seconds.
-- **Why this decision:** the four checks above, ticked when true. All four ticked means the turbine slows.
+- **Why this decision:** the five checks above, ticked when true. All five ticked means the turbine slows.
 - **Turbine:** a live rotor icon, rotor speed and blade angle (0° catches the wind, 90° is feathered).
 
 ## Results so far
 
-The model was tested on 699 held-out photos from the NABirds dataset that it never saw during training.
+Full write-up: [`experiments/results/REPORT.md`](experiments/results/REPORT.md).
 
-| Class | Test photos | Precision | Recall | AP50 |
-|---|---|---|---|---|
-| Eagle | 42 | 0.80 | 0.87 | 0.90 |
-| Vulture | 27 | 0.48 | 0.71 | 0.68 |
-| Raven / Hawk | 164 | 0.76 | 0.84 | 0.87 |
-| Other bird | 466 | 0.91 | 0.95 | 0.98 |
-| **All** | **699** | **0.74** | **0.84** | **0.86** |
+Tested on **4,715 frames from 83 bird videos the system never saw** (FBD-SV-2024 test split). Every setting was fixed before these videos were scored, and they were scored once. Brackets are 95% intervals from resampling whole videos.
 
-Precision is how often a call is right. Recall is how many real birds it finds. AP50 combines the two.
+| | Old single model | Motion detection only (no AI) | **Current system** |
+|---|---|---|---|
+| Birds found, all sizes | 0.4% | 59.2% | **54.6%** [43.7, 64.8] |
+| Birds found, close (64+ px) | 4.6% | 53.6% | **85.6%** [55.4, 95.5] |
+| Birds found, tiny (<16 px) | 0.0% | 67.4% | **44.8%** [35.5, 53.2] |
+| False alarms per frame | 0.09 | 173.9 | **0.13** [0.09, 0.18] |
+| False "Eagle" calls per 1,000 frames | 13.8 | n/a | **4.2** [0.7, 9.3] |
 
-The full charts (confusion matrix, precision-recall curves, sample predictions) are in `experiments/results/test_eval/`.
+A controlled experiment (`training/distance_experiment.py`) shrank the same real birds to simulate distance. It then added the lens blur, sensor noise, haze and video compression a real camera would add. With a 1280 px camera and a 60° lens, the system finds 69% of eagle-sized birds at 75 m and 54% at 108 m. Detection falls to 60% at about 93 m [52, 137] and to almost none past 220 m. That is not yet enough warning for a fast eagle, and a 4K or telephoto camera is the predicted fix.
+
+![Detection vs distance and haze](experiments/results/distance_experiment.png)
+
+The species classifier is 90% accurate on 1,000 NABirds test photos and still 86% accurate when the bird is only 24 pixels across.
 
 **Limits of these numbers:**
 
-- They come from close-up photos, not turbine footage. The system has not yet been tested on real distant birds near turbines.
-- There were only 42 test eagles, so the eagle score could be several points off.
-- Distances are measured in screen pixels from one camera, so the system has no real sense of depth.
-- The turbine's slowdown is a simple simulation, not real turbine data.
+- No real wind-turbine footage has been tested yet. This is the most important next step.
+- There's no real eagle footage either. The demo clip `eagle_flying.mp4` appears to be a bird-shaped kite, and there were only 42 test eagles.
+- The intervals are wide because results vary a lot between videos; more test videos would narrow them.
+- Distances are estimated from pixel size, and the turbine's slowdown is a simulation.
 
 ## Training
 
-Training uses the [NABirds](https://dl.allaboutbirds.org/nabirds) dataset, which you need to download separately.
+Datasets (download separately):
+- [NABirds](https://dl.allaboutbirds.org/nabirds) for close-up photos with species labels
+- [FBD-SV-2024](https://figshare.com/articles/dataset/FBD-SV-2024/27377595) for surveillance video of distant flying birds. It is marked for research use; check the terms before commercial use.
 
-1. Turn NABirds into a 4-class dataset:
+1. Prepare the data:
 
    ```bash
    .venv/bin/python training/prepare_nabirds.py /path/to/nabirds
+   .venv/bin/python training/prepare_fbdsv.py /path/to/FBD-SV-2024
+   .venv/bin/python training/prepare_detector.py      # one-class detector set: NABirds + FBD-SV
+   .venv/bin/python training/prepare_classifier.py    # species crops, with low-res copies
    ```
 
-2. Train the model. This took about 11 hours on an M4 MacBook:
+2. Train the detector. This takes about 8 hours on an M4 iMac. Run the watchdog beside it: on Apple chips, long runs can slowly fill memory, and the watchdog restarts the run from its last checkpoint if that happens.
 
    ```bash
-   .venv/bin/python training/train.py --epochs 50
+   .venv/bin/python training/train.py --data datasets/bird_detector/data.yaml --weights models/raptors.pt \
+       --name bird_detector --imgsz 960 --batch 8 --epochs 25 --scale 0.5 --close-mosaic 5
+   training/watchdog.sh bird_detector 25
    ```
 
-3. Score it on the held-out test photos:
+   Then copy `runs/detect/runs/bird_detector/weights/best.pt` to `models/bird_detector.pt`.
+
+3. Train the species classifier (about 30 minutes):
 
    ```bash
-   .venv/bin/python training/evaluate.py
+   .venv/bin/python training/train_classifier.py
    ```
 
-4. Choose a confidence cutoff for each class:
+   Then copy `runs/species_classifier/weights/best.pt` to `models/species_classifier.pt`.
+
+4. Test:
 
    ```bash
-   .venv/bin/python -m training.tune_thresholds
+   .venv/bin/python -m training.prepare_motion_split   # 40 videos held back from training, full frame rate
+   .venv/bin/python -m training.tune_motion            # tune the motion check on those only
+   .venv/bin/python -m training.final_eval             # score the test videos once, with 95% intervals
+   .venv/bin/python -m training.distance_experiment
    ```
-
-   Copy the printed `CLASS_CONFIDENCE` line into `altamont/config.py`.
 
 ## Other tools
 
@@ -133,6 +158,10 @@ Training uses the [NABirds](https://dl.allaboutbirds.org/nabirds) dataset, which
 |---|---|
 | `.venv/bin/python benchmark.py video.mp4` | Measures speed for different settings and simulates turbine braking |
 | `.venv/bin/python plot_telemetry.py experiments/results/<file>.csv` | Plots blade angle, rotor speed, flight path straightness and time to reach the blades from a saved run |
+| `.venv/bin/python -m training.false_alarms <frames>` | Birds found by size, and false alarms, on any folder of labelled frames (use this on new turbine footage) |
+| `.venv/bin/python -m training.hybrid_eval <frames>` | The same, with and without the motion check (no error bars; use `final_eval` for reported numbers) |
+| `.venv/bin/python -m training.motion_baseline <frames>` | Scores plain motion detection, for comparison |
+| `.venv/bin/python -m training.audit_false_alarms <list>` | Image sheets of false alarms to check by eye |
 | `.venv/bin/python -m unittest discover -s tests -t .` | Runs the tests |
 
 Each run saves a CSV of every frame to `experiments/results/`.
@@ -145,13 +174,14 @@ benchmark.py          speed test and braking simulation
 plot_telemetry.py     charts from a saved run
 altamont/
   config.py           all settings: thresholds, turbine position, species classes
-  detection.py        bird detection, tracking and species voting
+  detection.py        bird detection, species identification, tracking and voting
+  motion.py           the motion check
   kinematics.py       Kalman filter, flight straightness, time to reach the blades
-  risk.py             risk score and the four-check explanation
+  risk.py             risk score and the five-check explanation
   turbine.py          turbine simulation and serial output
   pipeline.py         ties each frame's steps together and writes the CSV
   dashboard.py        the on-screen display
-training/             dataset preparation, training, evaluation, cutoff tuning
+training/             dataset preparation, training, watchdog, tests and experiments
 models/               model definition (trained weights are not in git)
 tests/                unit tests
 ```

@@ -20,7 +20,7 @@ WINDOW_NAME = "Altamont Pass"
 def get_args():
     parser = argparse.ArgumentParser(description="Raptor detection and turbine curtailment monitor")
     parser.add_argument("source", help="video file, camera number, or 'webcam'")
-    parser.add_argument("--model", default=config.MODEL_PATH)
+    parser.add_argument("--model", help="a single YOLO model (default: the two-stage detector and classifier if trained)")
     parser.add_argument("--every", type=int, default=5, help="run YOLO every N frames and track in between")
     parser.add_argument("--tracker", default="MIL", choices=["MIL", "CSRT", "KCF", "MOSSE"])
     parser.add_argument("--serial", help="serial port for the pitch microcontroller")

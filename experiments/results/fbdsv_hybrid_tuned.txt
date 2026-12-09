@@ -1,0 +1,11 @@
+
+=== detector size 960, 4715 frames from 83 videos ===
+                             AI only     AI + moving
+tiny  (<16 px)                 45.2%           44.2%
+small (16-32 px)               46.8%           44.6%
+medium (32-64 px)              64.5%           63.3%
+large (64+ px)                 85.8%           85.3%
+all                            55.0%           53.5%
+false alarms                     906             716
+false eagle /1000fr              4.5             4.2
+bird-free w/ alarm              8.4%            7.2%

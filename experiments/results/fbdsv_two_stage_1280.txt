@@ -1,0 +1,14 @@
+
+4715 frames: 3892 with birds, 823 without
+
+Birds found, by size in the original video:
+  tiny  (<16 px)       428 /   712  (60.1%)
+  small (16-32 px)    1208 /  2005  (60.2%)
+  medium (32-64 px)    892 /  1222  (73.0%)
+  large (64+ px)       266 /   388  (68.6%)
+  all                 2794 /  4327  (64.6%)
+
+False alarms (detections that match no real bird):
+  total 1806, by label: {'Unidentified bird': 1358, 'Other bird': 394, 'Vulture': 11, 'Raven / Hawk': 37, 'Eagle': 6}
+  bird-free frames with any false alarm: 196 / 823 (23.8%)
+  false eagle calls per 1,000 frames: 1.3

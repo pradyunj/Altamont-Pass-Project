@@ -219,7 +219,7 @@ class Dashboard:
         self.rotor_angle = 0.0
         self.history = None
 
-        self.layout = {"status": (70, 176), "risk": (188, 318), "why": (330, 512), "turbine": (524, 668)}
+        self.layout = {"status": (70, 172), "risk": (182, 306), "why": (316, 526), "turbine": (536, 672)}
         self.build_heat_field()
         self.build_blank()
         self.canvas = self.blank.copy()
@@ -269,7 +269,7 @@ class Dashboard:
         t.add("high", (bx + bw, by + 18), DIM, 11, anchor="ra")
         t.add(f"risk over the last {HISTORY_S:.0f} s", (bx, risk_top + 114), DIM, 11)
         t.add("WHY THIS DECISION", (self.x0 + 16, self.layout["why"][0] + 14), MUTED, 11, "medium")
-        t.add("The turbine slows only when all four are true.", (self.x0 + 16, self.layout["why"][1] - 24), DIM, 12)
+        t.add("The turbine slows only when all five are true.", (self.x0 + 16, self.layout["why"][1] - 24), DIM, 12)
         t.add("TURBINE", (self.x0 + 16, self.layout["turbine"][0] + 14), MUTED, 11, "medium")
         t.add("0° catches the wind  ·  90° feathered", (self.x0 + 130, self.layout["turbine"][1] - 20), DIM, 11)
         t.flush(self.blank)

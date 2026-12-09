@@ -1,0 +1,25 @@
+  500/4715 frames
+  1000/4715 frames
+  1500/4715 frames
+  2000/4715 frames
+  2500/4715 frames
+  3000/4715 frames
+  3500/4715 frames
+  4000/4715 frames
+  4500/4715 frames
+
+4715 frames: 3892 with birds, 823 without
+
+Birds found, by size in the original video:
+  tiny  (<16 px)       322 /   712  (45.2%)
+  small (16-32 px)     939 /  2005  (46.8%)
+  medium (32-64 px)    788 /  1222  (64.5%)
+  large (64+ px)       333 /   388  (85.8%)
+  all                 2382 /  4327  (55.0%)
+
+False alarms (detections that match no real bird):
+  total 906, by label: {'Other bird': 458, 'Unidentified bird': 382, 'Vulture': 10, 'Eagle': 21, 'Raven / Hawk': 35}
+  bird-free frames with any false alarm: 69 / 823 (8.4%)
+  false eagle calls per 1,000 frames: 4.5
+
+Saved 796 frames with false alarms to datasets/fbd_sv/two_stage_val_mistakes.txt
