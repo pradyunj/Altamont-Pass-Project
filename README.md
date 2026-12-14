@@ -1,6 +1,6 @@
 # Altamont Pass Project
 
-A camera-based bird tracker for wind turbines at Altamont Pass. It detects birds, tracks where they're flying, and slows down the turbine if a bird is headed toward the blades.
+A camera-based bird tracker for wind turbines at Altamont Pass. It detects birds, tracks where they're flying, and simulates slowing the turbine when a projected path crosses the blade area.
 
 ## How to run it
 
@@ -35,9 +35,11 @@ python main.py your_video.mp4 --pick-turbine
 - `backend.py` — tracks bird paths, predicts time to the blades, and simulates blade slowdown
 - `model.py` — runs YOLO bird detection, species classification, and motion filtering
 - `config.py` — settings like frame size, thresholds, and turbine coordinates
+- `test.py` — checks that zoomed views cover separate moving objects without counting a bird twice
 
 ## Notes
 
 - Automatically loads your trained two-stage **YOLOv11** bird detector (`models/bird_detector.pt`) and species classifier (`models/species_classifier.pt`) when present, falling back to `yolo11n.pt`. Pass `--model path/to/weights.pt` to use another model.
 - The turbine slowdown is simulated unless you pass `--serial /dev/ttyUSB0` for an Arduino/ESP32 controller.
 - Run with `--headless` to save a screenshot or CSV without opening a window.
+- Use `--tiles` to zoom in on motion. Run `python -m unittest discover` for offline checks. [Results and limitations](ROADMAP.md).
