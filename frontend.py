@@ -1,4 +1,3 @@
-"""Camera-space activity map. Color measures recent occupancy, not danger."""
 import math
 from collections import deque
 from functools import lru_cache
@@ -9,20 +8,31 @@ from PIL import Image, ImageDraw, ImageFont
 
 import config
 
-INK, PANEL, WHITE, DIM, LINE, GOLD = (
-    "#030608", "#091216", "#e9f6fa", "#96b2bc", "#1d343c", "#ffbb5d"
-)
-COLORS = ["#04121c", "#066681", "#12d2d1", "#f6d057", "#ff833e", "#ff5132"]
+# Color palette (matte charcoal SCADA theme)
+BG_DARK = "#14181E"
+CARD_BG = "#1A2029"
+BORDER = "#2A323D"
+TEXT_MAIN = "#E6EDF3"
+TEXT_DIM = "#8B949E"
+GREEN = "#22C55E"
+GREEN_BG = "#132A1C"
+AMBER = "#F59E0B"
+AMBER_BG = "#281F10"
+RED = "#EF4444"
+RED_BG = "#2D1517"
+
+# Warm ridge heatmap stops (transparent-dark -> amber -> orange-red)
+HEAT_STOPS = ["#000000", "#451A03", "#B45309", "#F59E0B", "#FB923C", "#EF4444"]
 
 
 @lru_cache(None)
-def font(size, style):
-    names = {
-        "regular": ["IBMPlexSans_400Regular.ttf", "IBMPlexSans-Regular.ttf", "Arial.ttf", "DejaVuSans.ttf"],
-        "bold": ["IBMPlexSans_700Bold.ttf", "IBMPlexSans-Bold.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf"],
-        "mono": ["IBMPlexMono-Regular.ttf", "Menlo.ttc", "consola.ttf", "DejaVuSansMono.ttf"],
+def get_font(size, style="regular"):
+    candidates = {
+        "regular": ["SFNS.ttf", "Helvetica.ttc", "Arial.ttf", "DejaVuSans.ttf"],
+        "bold": ["HelveticaNeue.ttc", "Arial Bold.ttf", "DejaVuSans-Bold.ttf", "Arial.ttf"],
+        "mono": ["Menlo.ttc", "SFNSMono.ttf", "DejaVuSansMono.ttf", "Courier New.ttf"],
     }
-    for name in names[style]:
+    for name in candidates[style]:
         try:
             return ImageFont.truetype(name, size)
         except OSError:
@@ -30,255 +40,451 @@ def font(size, style):
     return ImageFont.load_default(size=size)
 
 
-def palette():
-    stops = np.array([list(bytes.fromhex(c[1:])) for c in COLORS])
-    return np.stack([np.interp(np.linspace(0, len(row)-1, 256), np.arange(len(row)), row)
-                     for row in stops.T], axis=1).astype(np.uint8)
+def make_heat_palette():
+    stops = np.array([list(bytes.fromhex(c[1:])) for c in HEAT_STOPS])
+    lut = np.stack(
+        [np.interp(np.linspace(0, len(col) - 1, 256), np.arange(len(col)), col) for col in stops.T],
+        axis=1,
+    )
+    return lut.astype(np.uint8)
 
 
-# A spread-wing silhouette, facing up. Draw in display pixels, not camera pixels.
-def raptor(pen, x, y, span, color, scale, outline=None):
-    wing = [(0,-10),(2,-9),(3,-4),(12,-6),(21,-14),(34,-17),(50,-24),
-            (45,-18),(37,-14),(50,-17),(46,-13),(35,-9),(47,-11),
-            (43,-7),(33,-4),(42,-5),(34,0),(23,3),(14,3),(5,6),(3,11),(7,17),(0,19)]
-    shape = wing + [(-u,v) for u,v in wing[-2:0:-1]]
-    pen.polygon([((x+u*span/100)*scale, (y+v*span/100)*scale) for u,v in shape],
-                color, outline, width=scale)
+def heading_text(vx, vy):
+    if abs(vx) < 1e-2 and abs(vy) < 1e-2:
+        return "---"
+    deg = (math.degrees(math.atan2(vy, vx)) + 90) % 360
+    dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+            "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+    label = dirs[int((deg + 11.25) // 22.5) % 16]
+    return f"{int(deg):03d}° {label}"
+
+
+def draw_bird_icon(draw, x, y, span, color, scale):
+    wing = [
+        (0, -10), (2, -9), (3, -4), (12, -6), (21, -14), (34, -17), (50, -24),
+        (45, -18), (37, -14), (50, -17), (46, -13), (35, -9), (47, -11),
+        (43, -7), (33, -4), (42, -5), (34, 0), (23, 3), (14, 3), (5, 6),
+        (3, 11), (7, 17), (0, 19),
+    ]
+    pts = wing + [(-u, v) for u, v in wing[-2:0:-1]]
+    poly = [((x + u * span / 100) * scale, (y + v * span / 100) * scale) for u, v in pts]
+    draw.polygon(poly, fill=color)
+
+
+def draw_turbine_blades(draw, cx, cy, radius, angle, scale, fill="#D8E0E8", outline="#94A3B8"):
+    for k in range(3):
+        a = angle + k * (2 * math.pi / 3)
+        ca, sa = math.cos(a), math.sin(a)
+        nx, ny = -sa, ca
+        pts = [
+            (cx + nx * radius * 0.035, cy + ny * radius * 0.035),
+            (cx + ca * radius * 0.25 + nx * radius * 0.045, cy + sa * radius * 0.25 + ny * radius * 0.045),
+            (cx + ca * radius, cy + sa * radius),
+            (cx + ca * radius * 0.25 - nx * radius * 0.025, cy + sa * radius * 0.25 - ny * radius * 0.025),
+            (cx - nx * radius * 0.035, cy - ny * radius * 0.035),
+        ]
+        draw.polygon([(px * scale, py * scale) for px, py in pts], fill=fill, outline=outline)
+    hub_r = max(3, radius * 0.07)
+    draw.ellipse(
+        ((cx - hub_r) * scale, (cy - hub_r) * scale, (cx + hub_r) * scale, (cy + hub_r) * scale),
+        fill=fill,
+        outline=outline,
+        width=max(1, scale),
+    )
 
 
 @lru_cache(maxsize=1)
-def terrain():
-    """Project a synthetic height field back to front, with hidden lines removed."""
-    image = np.zeros((648, 1152, 3), np.uint8)
-    y, x = np.ogrid[:648, :1152]
-    haze = np.exp(-((y-366)/135)**2 - ((x-580)/700)**2)
-    image[:] = [3, 8, 12] + haze[:, :, None]*[6, 27, 34]
-    for j in range(24, 648, 32):
-        image[j, 16::32] = (35, 59, 66)
-    u = np.linspace(-1.8, 1.8, 441)
-    last = None
-    for i in range(139):
-        depth = i/138
-        z = 1/(1.85-depth)
-        X = 576 + 630*u*z
-        hill = (82*np.sin(5*u+depth*10) + 38*np.cos(10*u-depth*11) +
-                15*np.sin(19*u+depth*18) + 7*np.sin(42*u-depth*22))
-        ridge = 95*np.cos(12*depth+u*3) + hill + 130*np.abs(u)
-        Y = 308 + 438*depth**1.8 - ridge*z*.86
-        row = np.rint(np.column_stack((X,Y))).astype(np.int32)
-        if last is not None:
-            shade = int(8 + 16*(1-depth))
-            cv2.fillPoly(image, [np.vstack((row, last[::-1]))], (3, shade, shade+6))
-            if i % 2 == 0:
-                tint = (26, 104, 119) if i % 10 == 0 else (12, 54, 69)
-                cv2.polylines(image, [row], False, tint, 1, cv2.LINE_AA)
-            for a,b in zip(last[::5],row[::5]):
-                cv2.line(image, a, b, (12, 51, 62), 1, cv2.LINE_AA)
-        last = row
-    return image
+def build_altamont_hills(w=1180, h=900):
+    """Daylight Altamont Pass sky and golden California rolling hills for demo mode."""
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    y_norm = np.linspace(0.0, 1.0, h)[:, None]
+
+    # Soft blue California sky fading to warm hazy horizon
+    top_rgb = np.array([118, 166, 208], dtype=np.float32)
+    mid_rgb = np.array([186, 210, 226], dtype=np.float32)
+    bot_rgb = np.array([224, 216, 198], dtype=np.float32)
+
+    sky = np.where(
+        y_norm < 0.55,
+        top_rgb + (mid_rgb - top_rgb) * (y_norm / 0.55),
+        mid_rgb + (bot_rgb - mid_rgb) * ((y_norm - 0.55) / 0.45),
+    )
+    img[:] = np.clip(sky[:, None, :], 0, 255).astype(np.uint8)
+
+    xs = np.arange(w, dtype=np.float32)
+    layers = [
+        (0.67, 36, 0.0045, 0.6, (158, 150, 134)),
+        (0.73, 44, 0.0055, 2.1, (166, 144, 110)),
+        (0.80, 38, 0.0068, 4.0, (176, 146, 98)),
+        (0.87, 30, 0.0085, 1.3, (154, 124, 78)),
+    ]
+    for base_y, amp, freq, phase, color in layers:
+        ridge = (
+            h * base_y
+            + amp * np.sin(xs * freq + phase)
+            + (amp * 0.4) * np.cos(xs * freq * 2.3 - phase)
+            + (amp * 0.15) * np.sin(xs * freq * 5.1 + phase)
+        )
+        poly = np.vstack([
+            np.column_stack([xs, ridge]),
+            [[w - 1, h - 1], [0, h - 1]],
+        ]).astype(np.int32)
+        cv2.fillPoly(img, [poly], color)
+        # Subtle ridge highlight
+        cv2.polylines(img, [np.column_stack([xs, ridge]).astype(np.int32)], False, (196, 174, 132), 1, cv2.LINE_AA)
+
+    return img
 
 
 class Dashboard:
     width, height = 1600, 900
+    view_w = 1180
+    side_w = 420
 
     def __init__(self, calibrated=False, scale=1):
         self.calibrated = calibrated
         self.scale = max(1, min(2, scale))
         self.heat = np.zeros((180, 320), np.float32)
-        self.colors = palette()
-        intensity = np.minimum(np.arange(256), 200)[:, None] / 255
-        self.glow = (self.colors * intensity).astype(np.uint8)
-        self.legend = Image.fromarray(self.colors[None, :, :]).resize((256*self.scale, 10*self.scale))
-        self.layer = 0
-        self.angle = -1.3
-        self.elapsed = 0
+        self.heat_lut = make_heat_palette()
+        self.layer = 0  # 0 = Overlay, 1 = Terrain, 2 = Camera
+        self.angle = -1.2
         self.history = deque(maxlen=120)
 
     def key(self, key):
         if key == ord("h"):
             self.layer = (self.layer + 1) % 3
-        if key == ord("r"):
+        elif key == ord("r"):
             self.heat.fill(0)
 
     def observe(self, visible, dt):
-        self.heat *= math.exp(-dt / 12)
+        self.heat *= math.exp(-dt / 12.0)
         for bird, flight in visible.values():
             if bird["confirmed"]:
-                x, y = int(flight["x"] // 4), int(flight["y"] // 4)
-                if 0 <= x < 320 and 0 <= y < 180:
-                    self.heat[y, x] += min(dt, .25)
+                gx = int(flight["x"] / config.FRAME_WIDTH * 320)
+                gy = int(flight["y"] / config.FRAME_HEIGHT * 180)
+                if 0 <= gx < 320 and 0 <= gy < 180:
+                    self.heat[gy, gx] += min(dt, 0.25)
 
-    def background(self, frame):
-        camera = terrain() if self.layer == 1 else cv2.resize(frame, (1152, 648))[:, :, ::-1]
-        if self.layer == 2:
-            return camera
-        density = cv2.GaussianBlur(self.heat, (0, 0), 5)
-        values = np.sqrt(density / max(.0001, float(density.max())))
-        index = cv2.resize((values * 255).astype(np.uint8), (1152, 648))
-        heat = self.glow[index]
+    def _build_viewport_rgb(self, frame):
         if self.layer == 1:
-            return cv2.add(camera, heat)
-        return cv2.addWeighted(camera, .72, heat, .85, 0)
+            base = build_altamont_hills(self.view_w, self.height).copy()
+        else:
+            base = cv2.resize(frame, (self.view_w, self.height))[:, :, ::-1]
 
-    def turbines(self, canvas, rpm, dt, demo):
-        self.angle = (self.angle + math.tau * rpm * dt / 60) % math.tau
-        if not demo and self.layer != 1:
-            return
-        s = self.scale
-        field = canvas.crop(tuple(i*s for i in (24, 96, 1176, 744)))
-        pen = ImageDraw.Draw(field, "RGBA")
+        if self.layer == 2:
+            return base
 
-        def polygon(points, color):
-            pen.polygon([(round(x*s), round(y*s)) for x, y in points], color)
+        density = cv2.GaussianBlur(self.heat, (0, 0), 5)
+        peak = float(density.max())
+        if peak > 1e-4:
+            norm = np.sqrt(density / peak)
+            idx = cv2.resize((norm * 255).astype(np.uint8), (self.view_w, self.height))
+            alpha = cv2.resize((norm * 0.58).astype(np.float32), (self.view_w, self.height))[:, :, None]
+            heat_rgb = self.heat_lut[idx].astype(np.float32)
+            base = np.clip(base.astype(np.float32) * (1.0 - alpha) + heat_rgb * alpha, 0, 255).astype(np.uint8)
+        return base
 
-        def mill(x, y, radius, phase, color):
-            def xy(u, v):
-                return x + radius*u, y + radius*v
+    def _to_view(self, x, y):
+        return x * (self.view_w / config.FRAME_WIDTH), y * (self.height / config.FRAME_HEIGHT)
 
-            base = min(644, y + 1.37*radius)
-            polygon([xy(-.018, 0), xy(.018, 0), (x+.04*radius, base), (x-.04*radius, base)], color)
-            for blade in range(3):
-                a = phase + blade * math.tau / 3
-                dx, dy = math.cos(a), math.sin(a)
-                shape = [(0, -.012), (.22, -.046), (1, .006), (.95, .016), (.25, .032), (0, .014)]
-                polygon([xy(u*dx-v*dy, u*dy+v*dx) for u,v in shape], color)
-            hub = .048*radius
-            pen.ellipse(((x-hub)*s, (y-hub)*s, (x+hub)*s, (y+hub)*s), GOLD, INK, 2*s)
+    def _draw_reticle(self, draw, cx, cy, r, color, scale):
+        s = scale
+        # Outer and inner technical rings
+        draw.ellipse(((cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s), outline=color, width=max(1, s))
+        ir = r * 0.58
+        draw.ellipse(((cx - ir) * s, (cy - ir) * s, (cx + ir) * s, (cy + ir) * s), outline=color, width=max(1, s))
 
-        if demo:
-            for i, (x,y,r) in enumerate([(61,332,39),(173,292,57),(268,352,34),
-                                         (859,342,44),(968,288,76),(1097,334,47)]):
-                mill(x, y, r, self.angle+i*.7, "#99dbed90")
-        x, y = config.TURBINE_CENTER
-        mill(.9*x, .9*y, .9*config.ROTOR_RADIUS_PX, self.angle, "#c4edffbc")
-        canvas.paste(field, (24*s, 96*s))
+        # Radial degree tick marks around the swept zone
+        for deg in range(0, 360, 5):
+            rad = math.radians(deg)
+            if deg % 90 == 0:
+                t_in, t_out = r - 18, r + 14
+            elif deg % 30 == 0:
+                t_in, t_out = r - 12, r + 4
+            else:
+                t_in, t_out = r - 6, r
+            x1, y1 = cx + math.cos(rad) * t_in, cy + math.sin(rad) * t_in
+            x2, y2 = cx + math.cos(rad) * t_out, cy + math.sin(rad) * t_out
+            draw.line([(x1 * s, y1 * s), (x2 * s, y2 * s)], fill=color, width=max(1, s))
+
+    def _draw_brackets(self, draw, x, y, w, h, color, scale):
+        s = scale
+        arm = max(10, min(22, int(min(w, h) * 0.3)))
+        lw = max(2, 2 * s)
+        x1, y1, x2, y2 = x, y, x + w, y + h
+        corners = [
+            [(x1, y1 + arm), (x1, y1), (x1 + arm, y1)],
+            [(x2 - arm, y1), (x2, y1), (x2, y1 + arm)],
+            [(x1, y2 - arm), (x1, y2), (x1 + arm, y2)],
+            [(x2 - arm, y2), (x2, y2), (x2, y2 - arm)],
+        ]
+        for pts in corners:
+            draw.line([(px * s, py * s) for px, py in pts], fill=color, width=lw)
+
+    def _draw_demo_turbine(self, draw, cx, cy, r, scale):
+        s = scale
+        # Tapered white tower anchored into the ridge
+        base_y = self.height - 72
+        tower = [
+            ((cx - 8) * s, cy * s),
+            ((cx + 8) * s, cy * s),
+            ((cx + 15) * s, base_y * s),
+            ((cx - 15) * s, base_y * s),
+        ]
+        draw.polygon(tower, fill="#E2E8F0", outline="#94A3B8")
+        # Small concrete pad at the base
+        draw.rectangle(
+            ((cx - 22) * s, (base_y - 4) * s, (cx + 22) * s, (base_y + 4) * s),
+            fill="#94A3B8",
+            outline="#64748B",
+        )
+        draw_turbine_blades(draw, cx, cy, r * 0.86, self.angle, s, fill="#F8FAFC", outline="#94A3B8")
 
     def draw(self, frame, fps, mode, monitor, dt):
-        self.elapsed += dt
         self.observe(monitor.visible, dt)
         self.history.append(monitor.turbine.rpm)
+        self.angle += (monitor.turbine.rpm / 60.0) * 2.0 * math.pi * dt
+
         s = self.scale
-        canvas = Image.new("RGB", (1600*s, 900*s), INK)
-        surface = Image.fromarray(self.background(frame))
-        if s > 1:
-            surface = surface.resize((1152*s, 648*s), Image.Resampling.BILINEAR)
-        canvas.paste(surface, (24*s, 96*s))
+        canvas = Image.new("RGB", (self.width * s, self.height * s), BG_DARK)
+
+        # Paste viewport
+        view_rgb = self._build_viewport_rgb(frame)
+        view_img = Image.fromarray(view_rgb).resize((self.view_w * s, self.height * s), Image.BILINEAR)
+        canvas.paste(view_img, (0, 0))
         pen = ImageDraw.Draw(canvas, "RGBA")
 
-        def text(x, y, value, size=17, color=WHITE, style="regular", anchor="lm"):
-            pen.text((x*s, y*s), str(value), color, font(size*s, style), anchor=anchor)
+        def txt(x, y, val, size, color=TEXT_MAIN, style="regular", anchor="lm"):
+            pen.text((x * s, y * s), str(val), fill=color, font=get_font(size * s, style), anchor=anchor)
 
-        def line(coords, color=LINE, width=1):
-            pen.line([(int(x*s), int(y*s)) for x, y in coords], color, width*s)
+        def rbox(x, y, w, h, fill, outline=None, radius=8, width=1):
+            pen.rounded_rectangle(
+                (x * s, y * s, (x + w) * s, (y + h) * s),
+                radius=radius * s,
+                fill=fill,
+                outline=outline,
+                width=max(1, width * s) if outline else 0,
+            )
 
-        def box(x, y, w, h, fill=PANEL, radius=10):
-            pen.rounded_rectangle((x*s, y*s, (x+w)*s, (y+h)*s), radius*s, fill)
+        # Turbine reticle (+ simulated turbine in terrain view)
+        tcx, tcy = self._to_view(*config.TURBINE_CENTER)
+        tr = config.ROTOR_RADIUS_PX * (self.view_w / config.FRAME_WIDTH)
+        if self.layer == 1:
+            self._draw_demo_turbine(pen, tcx, tcy, tr, s)
 
-        def point(x, y):
-            return 24 + .9*x, 96 + .9*y
+        reticle_color = RED if monitor.threat_ids else (AMBER if monitor.curtailing else "#475569B8")
+        self._draw_reticle(pen, tcx, tcy, tr, reticle_color, s)
 
-        raptor(pen, 59, 44, 68, GOLD, s)
-        text(113, 41, "Altamont Pass", 28, WHITE, "bold")
-        text(373, 42, "RAPTOR MONITOR", 16, "#68d8e8", "mono")
-        text(1176, 41, mode, 16, DIM, "mono", "rm")
-        text(1216, 41, f"{fps:4.1f} fps", 16, WHITE, "mono")
-        text(1556, 41, f"{int(self.elapsed)//60:02}:{int(self.elapsed)%60:02}", 18, WHITE, "mono", "rm")
-        line([(24, 77), (1576, 77)])
-
-        if self.layer == 0:
-            for x in range(168, 1176, 144):
-                line([(x, 96), (x, 744)], "#ffffff12")
-            for y in range(204, 744, 108):
-                line([(24, y), (1176, y)], "#ffffff12")
-        self.turbines(canvas, monitor.turbine.rpm, dt, mode.startswith("DEMO"))
-        cx, cy = point(*config.TURBINE_CENTER)
-        r = .9 * config.ROTOR_RADIUS_PX
-        bounds = tuple(round(v*s) for v in (cx-r, cy-r, cx+r, cy+r))
-        ring = GOLD if monitor.curtailing else "#76dbe8ab"
-        for angle in range(0, 360, 6):
-            pen.arc(bounds, angle, angle+3, ring, 2*s)
-        for angle in range(0, 360, 90):
-            pen.arc(bounds, angle-6, angle+6, ring, 4*s)
-        line([(cx-9, cy), (cx+9, cy)], WHITE)
-        line([(cx, cy-9), (cx, cy+9)], WHITE)
-        for number, (bird, flight) in monitor.visible.items():
+        # Draw tracked birds, trails, brackets, and 5s dotted forecast
+        for tid, (bird, flight) in monitor.visible.items():
             selected = bird is monitor.target
-            color = GOLD if selected else WHITE
-            trail = [point(*p) for p in monitor.paths[number].trail]
+            accent = AMBER if selected else "#E6EDF3"
+
+            trail = [self._to_view(*p) for p in monitor.paths[tid].trail]
             if len(trail) > 1:
-                line(trail, color, 2)
-            x, y = point(flight["x"], flight["y"])
-            if not (24 <= x < 1176 and 96 <= y < 744):
+                pen.line([(px * s, py * s) for px, py in trail], fill=accent, width=max(2, 2 * s))
+
+            bx, by = self._to_view(flight["x"], flight["y"])
+            if not (0 <= bx <= self.view_w and 0 <= by <= self.height):
                 continue
+
             if selected and self.layer != 2:
-                t = min(5., flight["ttc"])
-                dx = .9 * flight.get("vx", 0) * t
-                dy = .9 * flight.get("vy", 0) * t
-                for j in range(1, 13):
-                    u = j/12
-                    px, py = x+dx*u, y+dy*u
-                    if 30 < px < 1170 and 102 < py < 738:
-                        pen.ellipse(((px-2)*s,(py-2)*s,(px+2)*s,(py+2)*s), GOLD)
-            span = min(72 if selected else 46, 2*max(6, min(x-24, 1176-x)))
-            raptor(pen, x, y, span+7, INK, s)
-            raptor(pen, x, y, span, color, s)
-            label = f"#{number}  {bird['name']}" if selected else f"#{number}"
-            w = int(font(16*s, "bold").getlength(label)/s)+22
-            left, top = min(x+19, 1170-w), max(102, y-55) if y > 160 else y+14
-            box(left, top, w, 30, "#090909ed", 6)
-            text(left+11, top+15, label, 16, color, "bold")
-        box(42, 114, 182, 34, "#090909ee")
-        text(56, 131, "Marked zone" if self.calibrated else "Virtual zone", 16, WHITE, "bold")
-        text(210, 131, "2D", 14, GOLD, "mono", "rm")
+                horizon = min(5.0, flight["ttc"])
+                dx = flight.get("vx", 0.0) * horizon * (self.view_w / config.FRAME_WIDTH)
+                dy = flight.get("vy", 0.0) * horizon * (self.height / config.FRAME_HEIGHT)
+                for step in range(1, 15):
+                    u = step / 14.0
+                    px, py = bx + dx * u, by + dy * u
+                    if 10 < px < self.view_w - 10 and 10 < py < self.height - 10:
+                        pen.ellipse(((px - 2.5) * s, (py - 2.5) * s, (px + 2.5) * s, (py + 2.5) * s), fill=AMBER)
 
-        box(1196, 96, 380, 648)
-        track_id = next((n for n,(b,_) in monitor.visible.items() if b is monitor.target), None)
-        title = f"TRACK   /   {track_id:02d}" if track_id is not None else "BIRD TRACKING"
-        text(1220, 128, title, 15, "#68d8e8", "mono")
-        raptor(pen, 1510, 132, 89, GOLD if monitor.target else DIM, s)
+            # Bird icon in terrain mode, corner brackets on all modes
+            if self.layer == 1:
+                draw_bird_icon(pen, bx, by, 58 if selected else 38, "#1E1B18", s)
+
+            bbox = bird.get("bbox")
+            if bbox:
+                rx, ry = self._to_view(bbox[0], bbox[1])
+                rw = bbox[2] * (self.view_w / config.FRAME_WIDTH)
+                rh = bbox[3] * (self.height / config.FRAME_HEIGHT)
+                self._draw_brackets(pen, rx, ry, max(36, rw), max(36, rh), accent, s)
+                tag_x, tag_y = rx, max(16, ry - 32)
+            else:
+                half = 34 if selected else 24
+                self._draw_brackets(pen, bx - half, by - half, half * 2, half * 2, accent, s)
+                tag_x, tag_y = bx - half, max(16, by - half - 32)
+
+            if selected:
+                conf_txt = f"  P:{bird['conf']:.2f}" if not mode.startswith("DEMO") else ""
+                label = f"TRK-{tid:02d}  {bird['name'].upper()}{conf_txt}"
+                tw = int(get_font(13 * s, "mono").getlength(label) / s) + 18
+                tag_x = min(tag_x, self.view_w - tw - 12)
+                rbox(tag_x, tag_y, tw, 24, AMBER, radius=4)
+                txt(tag_x + 9, tag_y + 12, label, 13, "#111418", "mono")
+            else:
+                label = f"TRK-{tid:02d}"
+                tw = int(get_font(12 * s, "mono").getlength(label) / s) + 14
+                rbox(tag_x, tag_y, tw, 22, "#14181ED8", BORDER, radius=4)
+                txt(tag_x + 7, tag_y + 11, label, 12, TEXT_MAIN, "mono")
+
+        # Viewport HUD pills (top-left, bottom-left, bottom-right)
+        feed_tag = "DEMO" if mode.startswith("DEMO") else "LIVE"
+        pill_text = f"CAM-01  •  {int(round(fps))} FPS  •  {feed_tag}"
+        pw = int(get_font(13 * s, "mono").getlength(pill_text) / s) + 40
+        rbox(18, 18, pw, 32, "#14181EE0", BORDER, radius=6)
+        pen.ellipse((30 * s, 30 * s, 38 * s, 38 * s), fill=GREEN)
+        txt(46, 34, pill_text, 13, TEXT_MAIN, "mono")
+
+        layer_name = ("OVERLAY", "TERRAIN", "CAMERA")[self.layer]
+        zone_name = "MARKED 2D" if self.calibrated else "VIRTUAL 2D"
+        rbox(18, self.height - 52, 220, 34, "#14181ED8", BORDER, radius=6)
+        txt(30, self.height - 35, f"{layer_name}  •  {zone_name}", 12, TEXT_MAIN, "mono")
+
+        rbox(self.view_w - 230, self.height - 52, 212, 34, "#14181ED8", BORDER, radius=6)
+        txt(self.view_w - 124, self.height - 35, f"TRACKS: {len(monitor.visible)}  •  5s PATH", 12, TEXT_MAIN, "mono", "mm")
+
+        # Sidebar separator
+        sx = self.view_w
+        pen.line([(sx * s, 0), (sx * s, self.height * s)], fill=BORDER, width=max(1, s))
+
+        # 1. Sidebar Header
+        txt(sx + 24, 38, "ALTAMONT PASS", 22, TEXT_MAIN, "bold")
+        txt(sx + 24, 62, "TURBINE MONITOR // T-04", 12, TEXT_DIM, "mono")
+
+        if monitor.threat_ids:
+            st_label, st_col, st_bg = "SLOWING", RED, RED_BG
+        elif monitor.curtailing:
+            st_label, st_col, st_bg = "HOLDING", AMBER, AMBER_BG
+        else:
+            st_label, st_col, st_bg = "WATCHING", GREEN, GREEN_BG
+
+        rbox(self.width - 134, 28, 110, 30, st_bg, st_col, radius=15)
+        pen.ellipse(((self.width - 120) * s, 39 * s, (self.width - 112) * s, 47 * s), fill=st_col)
+        txt(self.width - 104, 43, st_label, 12, st_col, "mono")
+        pen.line([((sx + 24) * s, 84 * s), ((self.width - 24) * s, 84 * s)], fill=BORDER, width=max(1, s))
+
+        # 2. Rotor Telemetry Card (spinning 3-blade turbine dial + segmented pitch gauge)
+        rbox(sx + 24, 102, self.side_w - 48, 306, CARD_BG, BORDER, radius=10)
+        dial_cx, dial_cy, dial_r = sx + self.side_w // 2, 218, 86
+        pen.ellipse(
+            ((dial_cx - dial_r) * s, (dial_cy - dial_r) * s, (dial_cx + dial_r) * s, (dial_cy + dial_r) * s),
+            outline="#334155",
+            width=max(1, s),
+        )
+        for deg in range(0, 360, 10):
+            rad = math.radians(deg)
+            tin = dial_r - (9 if deg % 30 == 0 else 4)
+            pen.line(
+                [((dial_cx + math.cos(rad) * tin) * s, (dial_cy + math.sin(rad) * tin) * s),
+                 ((dial_cx + math.cos(rad) * dial_r) * s, (dial_cy + math.sin(rad) * dial_r) * s)],
+                fill="#475569",
+                width=max(1, s),
+            )
+        blade_tint = AMBER if monitor.curtailing else "#CBD5E1"
+        draw_turbine_blades(pen, dial_cx, dial_cy, dial_r * 0.78, self.angle, s, fill="#1E293B", outline=blade_tint)
+        rbox(dial_cx - 58, dial_cy + 14, 116, 28, "#14181EE6", BORDER, radius=6)
+        txt(dial_cx, dial_cy + 28, f"{monitor.turbine.rpm:.1f} RPM", 15, TEXT_MAIN, "mono", "mm")
+
+        # Segmented blade pitch gauge
+        txt(sx + 40, 336, "ROTOR SPEED", 12, TEXT_DIM, "mono")
+        txt(self.width - 40, 336, f"PITCH {monitor.turbine.pitch:.1f}°", 12, TEXT_MAIN, "mono", "rm")
+
+        segs = 24
+        bar_x, bar_y, bar_w, bar_h = sx + 40, 356, self.side_w - 80, 14
+        seg_w = (bar_w - (segs - 1) * 3) / segs
+        rpm_ratio = max(0.0, min(1.0, monitor.turbine.rpm / max(1.0, config.NOMINAL_RPM)))
+        lit = int(round(rpm_ratio * segs))
+        for i in range(segs):
+            x0 = bar_x + i * (seg_w + 3)
+            if i < lit:
+                col = RED if monitor.threat_ids else (AMBER if monitor.curtailing else GREEN)
+            else:
+                col = "#242C37"
+            pen.rectangle((x0 * s, bar_y * s, (x0 + seg_w) * s, (bar_y + bar_h) * s), fill=col)
+
+        txt(sx + 40, 388, f"0 RPM", 11, TEXT_DIM, "mono")
+        txt(self.width - 40, 388, f"{config.NOMINAL_RPM:.0f} RPM MAX", 11, TEXT_DIM, "mono", "rm")
+
+        # 3. Active Track Card
         target = monitor.target
-        text(1220, 174, target["name"] if target else "Watching sky", 24, WHITE, "bold")
-        entry = monitor.flight["ttc"] if target else math.inf
-        rows = [("Visible tracks", len(monitor.visible)),
-                ("Detector score", f"{target['conf']:.0%}" if target and not mode.startswith("DEMO") else "—"),
-                ("Projected entry", f"{entry:.1f} s" if math.isfinite(entry) else "—")]
-        for i, (key, value) in enumerate(rows):
-            y = 220+36*i
-            text(1220, y, key, 18, DIM)
-            text(1550, y, value, 18, WHITE, "mono", "rm")
-        line([(1220, 328), (1550, 328)])
-        text(1220, 361, "TURBINE SIMULATION", 15, "#68d8e8", "mono")
-        state = "Slowing" if monitor.threat_ids else "Holding" if monitor.curtailing else "Running"
-        text(1220, 406, state, 26, GOLD if monitor.curtailing else WHITE, "bold")
-        text(1550, 406, f"{monitor.turbine.rpm:.1f} rpm", 19, WHITE, "mono", "rm")
-        for y in (457, 493, 529):
-            line([(1220, y), (1550, y)])
-        if len(self.history) > 1:
-            trace = [(1550-2.75*i, 529-72*v/config.NOMINAL_RPM)
-                     for i,v in enumerate(reversed(self.history))]
-            area = [*trace, (trace[-1][0],529), (1550,529)]
-            pen.polygon([(x*s,y*s) for x,y in area], "#ffbb5d17")
-            line(trace, GOLD, 2)
-            y = trace[0][1]
-            pen.ellipse((1546*s, (y-4)*s, 1554*s, (y+4)*s), GOLD)
-        text(1220, 555, "Rotor speed  /  last 120 frames", 15, DIM)
-        for i,(k,v) in enumerate([("Blade pitch", f"{monitor.turbine.pitch:.1f}°"),
-                                  ("Slowdowns", monitor.switch.events),
-                                  ("Trigger IDs", ", ".join(map(str, monitor.threat_ids[:4])) or "—")]):
-            text(1220, 608+i*44, k, 18, DIM)
-            text(1550, 608+i*44, v, 18, WHITE, "mono", "rm")
+        flight = monitor.flight if target else None
+        card_fill = AMBER_BG if target else CARD_BG
+        card_border = AMBER if target else BORDER
+        rbox(sx + 24, 426, self.side_w - 48, 212, card_fill, card_border, radius=10)
+        if target:
+            pen.rounded_rectangle(
+                ((sx + 24) * s, 426 * s, (sx + 30) * s, 638 * s),
+                radius=3 * s,
+                fill=AMBER,
+            )
 
-        text(26, 787, ("Overlay", "Terrain", "Camera")[self.layer], 23, WHITE, "bold")
-        if self.layer != 2:
-            text(190, 788, "Recent time in view", 17, DIM)
-            canvas.paste(self.legend, (386*s, 783*s))
-            text(662, 788, "Peak", 16, DIM)
-        text(1574, 788, "Dotted path  /  next 5 s" if self.layer != 2 else "Camera  /  heat off", 16, DIM, "mono", "rm")
-        line([(24, 822), (1576, 822)])
-        for x, key, title in [(26,"H","Change layer"),(238,"R","Clear map"),(432,"Space","Pause"),(607,"Q","Quit")]:
-            w = 72 if key == "Space" else 30
-            box(x, 843, w, 30, "#193038", 6)
-            text(x+w/2, 858, key, 16, WHITE, "mono", "mm")
-            text(x+w+11, 858, title, 17, DIM)
-        text(1574, 858, "ILLUSTRATIVE TERRAIN   /   2D TRACKS" if self.layer == 1 else "ALTAMONT PASS   /   CA", 15, GOLD, "mono", "rm")
+        track_id = next((n for n, (b, _) in monitor.visible.items() if b is target), None)
+        t_header = f"TRACK #{track_id:02d} — {target['name'].upper()}" if target else "NO ACTIVE TARGET"
+        txt(sx + 44, 452, t_header, 13, TEXT_MAIN if target else TEXT_DIM, "mono")
+
+        if flight and math.isfinite(flight["ttc"]):
+            ttc_str = f"TTC {flight['ttc']:.1f}s"
+            ttc_col = RED if flight["ttc"] <= config.TTC_CRITICAL_S else AMBER
+        elif target:
+            ttc_str, ttc_col = "CLEAR PATH", GREEN
+        else:
+            ttc_str, ttc_col = "SCANNING", TEXT_DIM
+
+        txt(sx + 44, 492, ttc_str, 28, ttc_col, "bold")
+        txt(sx + 44, 518, "TIME TO BLADE ZONE", 11, TEXT_DIM, "mono")
+        pen.line([((sx + 44) * s, 536 * s), ((self.width - 40) * s, 536 * s)], fill=BORDER, width=max(1, s))
+
+        speed = math.hypot(flight.get("vx", 0), flight.get("vy", 0)) if flight else 0.0
+        head = heading_text(flight.get("vx", 0), flight.get("vy", 0)) if flight else "---"
+        tort = flight.get("tortuosity", 1.0) if flight else 0.0
+        path_lbl = ("DIRECT" if tort >= config.TORTUOSITY_THRESHOLD else "SOARING") if flight else "---"
+        conf_lbl = (f"{target['conf']:.0%}" if not mode.startswith("DEMO") else "DEMO") if target else "---"
+
+        txt(sx + 44, 560, "SPEED:", 12, TEXT_DIM, "mono")
+        txt(sx + 104, 560, f"{speed:.0f} px/s" if flight else "---", 12, TEXT_MAIN, "mono")
+        txt(sx + 216, 560, "HEADING:", 12, TEXT_DIM, "mono")
+        txt(self.width - 40, 560, head, 12, TEXT_MAIN, "mono", "rm")
+
+        txt(sx + 44, 594, "FLIGHT:", 12, TEXT_DIM, "mono")
+        txt(sx + 104, 594, path_lbl, 12, TEXT_MAIN, "mono")
+        txt(sx + 216, 594, "SCORE:", 12, TEXT_DIM, "mono")
+        txt(self.width - 40, 594, conf_lbl, 12, TEXT_MAIN, "mono", "rm")
+
+        # 4. Automated Response Card + RPM Sparkline
+        rbox(sx + 24, 656, self.side_w - 48, 174, CARD_BG, BORDER, radius=10)
+        txt(sx + 40, 680, "AUTOMATED RESPONSE", 12, TEXT_DIM, "mono")
+        pitch_state = "FEATHERING" if monitor.threat_ids else ("HOLDING" if monitor.curtailing else "STANDBY")
+        triggers = ", ".join(f"#{i}" for i in monitor.threat_ids[:4]) or "NONE"
+        rows = [
+            ("BLADE PITCH", pitch_state, AMBER if monitor.curtailing else TEXT_MAIN),
+            ("SLOWDOWNS", str(monitor.switch.events), TEXT_MAIN),
+            ("TRIGGERS", triggers, RED if monitor.threat_ids else TEXT_DIM),
+        ]
+        for idx_r, (k, v, col) in enumerate(rows):
+            ry = 708 + idx_r * 24
+            txt(sx + 40, ry, f"{k}:", 12, TEXT_DIM, "mono")
+            txt(self.width - 40, ry, v, 12, col, "mono", "rm")
+
+        # Compact RPM history trace at bottom of card
+        if len(self.history) > 1:
+            gx0, gx1, gy_bot, gh = sx + 40, self.width - 40, 816, 34
+            pen.line([(gx0 * s, gy_bot * s), (gx1 * s, gy_bot * s)], fill=BORDER, width=max(1, s))
+            span_x = gx1 - gx0
+            pts = [
+                (gx1 - span_x * (i / 119.0), gy_bot - gh * max(0.0, min(1.0, val / max(1.0, config.NOMINAL_RPM))))
+                for i, val in enumerate(reversed(self.history))
+            ]
+            pen.line([(px * s, py * s) for px, py in pts], fill=AMBER if monitor.curtailing else GREEN, width=max(2, 2 * s))
+
+        # 5. Bottom keyboard shortcuts bar
+        pen.line([((sx + 24) * s, 848 * s), ((self.width - 24) * s, 848 * s)], fill=BORDER, width=max(1, s))
+        shortcuts = [("H", "View", 76), ("Space", "Pause", 112), ("R", "Clear", 82), ("Q", "Quit", 68)]
+        cur_x = sx + 24
+        for key_lbl, action, slot_w in shortcuts:
+            kw = 48 if key_lbl == "Space" else 22
+            rbox(cur_x, 861, kw, 22, "#222A35", BORDER, radius=4)
+            txt(cur_x + kw / 2, 872, key_lbl, 11, TEXT_MAIN, "mono", "mm")
+            txt(cur_x + kw + 7, 872, action, 11, TEXT_DIM, "regular")
+            cur_x += slot_w + 10
+
         return cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
