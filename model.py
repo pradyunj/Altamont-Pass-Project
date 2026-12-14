@@ -90,6 +90,8 @@ def load_model(model_path: str = None):
     if model_path == "two-stage":
         return TwoStageModel(config.DETECTOR_PATH, config.CLASSIFIER_PATH), False
     if model_path is None:
+        if os.path.isfile(config.DETECTOR_PATH) and os.path.isfile(config.CLASSIFIER_PATH):
+            return TwoStageModel(config.DETECTOR_PATH, config.CLASSIFIER_PATH), False
         model_path = config.MODEL_PATH
     from ultralytics import YOLO
     model = YOLO(model_path)
@@ -113,9 +115,13 @@ def identify(classifier, frame, boxes) -> list:
         return species
 
     crops = [square_crop(frame, *boxes[i]) for i in big]
-    results = classifier.predict(source=crops, verbose=False, imgsz=224)
-    for i, result in zip(big, results):
-        top, top_conf = int(result.probs.top1), float(result.probs.top1conf)
+    flipped = [cv2.flip(crop, 1) for crop in crops]
+    results = classifier.predict(source=crops + flipped, verbose=False, imgsz=224)
+    n = len(crops)
+    for idx, i in enumerate(big):
+        probs = 0.5 * (results[idx].probs.data.cpu().numpy() + results[idx + n].probs.data.cpu().numpy())
+        top = int(np.argmax(probs))
+        top_conf = float(probs[top])
         cls = config.CLASSIFIER_FOLDERS.get(classifier.names[top])
         if cls is not None and top_conf >= config.SPECIES_MIN_CONFIDENCE:
             species[i] = config.TAXONOMY[cls] + (top_conf,)
@@ -213,7 +219,10 @@ def vote_label(votes: dict, bird: dict) -> dict:
     name = bird["name"]
     if name not in votes:
         votes[name] = {"score": 0.0, "checks": 0, "protected": bird["protected"]}
-    votes[name]["score"] += bird["conf"]
+    _, _, w, h = bird["bbox"]
+    area_weight = min(2.0, max(0.35, max(w, h) / 64.0))
+    species_conf = bird.get("species_conf") or bird["conf"]
+    votes[name]["score"] += area_weight * species_conf
     votes[name]["checks"] += 1
 
     identified = [n for n in votes if n != config.UNIDENTIFIED_BIRD[0]]
@@ -315,7 +324,10 @@ class BirdTracker:
     def run_yolo(self, frame):
         self.frames_since_yolo = 0
         if self.tiles and self.source is not None:
-            birds = tiled_birds(self.model, self.is_coco, self.source)
+            if self.motion is not None and self.motion.mask is not None and self.motion.frames > self.motion.warmup:
+                birds = motion_roi_birds(self.model, self.is_coco, self.source, self.motion.mask, frame)
+            else:
+                birds = tiled_birds(self.model, self.is_coco, self.source)
         else:
             birds = find_birds(self.model, self.is_coco, frame)
         birds = outside_ignore_regions(birds)
@@ -370,5 +382,40 @@ def tiled_birds(model, is_coco, source):
     kept = []
     for bird in sorted(candidates, key=lambda b: -b["conf"]):
         if all(compute_iou(bird["bbox"], b["bbox"]) < .45 for b in kept):
+            kept.append(bird)
+    return kept
+
+
+def motion_roi_birds(model, is_coco, source, mask, resized_frame):
+    """Run full-frame detection plus native-resolution crops around up to 3 moving sky blobs."""
+    candidates = list(find_birds(model, is_coco, resized_frame))
+    src_h, src_w = source.shape[:2]
+    mask_h, mask_w = mask.shape[:2]
+    sx_src, sy_src = src_w / mask_w, src_h / mask_h
+    sx_out, sy_out = config.FRAME_WIDTH / src_w, config.FRAME_HEIGHT / src_h
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    blobs = sorted((cv2.boundingRect(c) for c in contours), key=lambda b: -(b[2] * b[3]))[:3]
+    for mx, my, mw, mh in blobs:
+        if mw * mh < 9:
+            continue
+        cx = (mx + mw / 2) * sx_src
+        cy = (my + mh / 2) * sy_src
+        crop_w = max(320, int(mw * sx_src * 2.5))
+        crop_h = max(320, int(mh * sy_src * 2.5))
+        left = max(0, min(src_w - crop_w, int(cx - crop_w / 2)))
+        top = max(0, min(src_h - crop_h, int(cy - crop_h / 2)))
+        crop = source[top:min(src_h, top + crop_h), left:min(src_w, left + crop_w)]
+        if crop.size == 0:
+            continue
+        for bird in find_birds(model, is_coco, crop):
+            x, y, w, h = bird["bbox"]
+            box = (round((left + x) * sx_out), round((top + y) * sy_out),
+                   max(1, round(w * sx_out)), max(1, round(h * sy_out)))
+            candidates.append(dict(bird, bbox=box))
+
+    kept = []
+    for bird in sorted(candidates, key=lambda b: -b["conf"]):
+        if all(compute_iou(bird["bbox"], b["bbox"]) < 0.45 for b in kept):
             kept.append(bird)
     return kept

@@ -38,6 +38,6 @@ python main.py your_video.mp4 --pick-turbine
 
 ## Notes
 
-- Uses **YOLOv11** (`yolo11n.pt`) by default. Pass `--model two-stage` to use custom `models/bird_detector.pt` + `models/species_classifier.pt` weights, or `--model path/to/weights.pt` for any other model.
+- Automatically loads your trained two-stage **YOLOv11** bird detector (`models/bird_detector.pt`) and species classifier (`models/species_classifier.pt`) when present, falling back to `yolo11n.pt`. Pass `--model path/to/weights.pt` to use another model.
 - The turbine slowdown is simulated unless you pass `--serial /dev/ttyUSB0` for an Arduino/ESP32 controller.
 - Run with `--headless` to save a screenshot or CSV without opening a window.
