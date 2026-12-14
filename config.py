@@ -4,7 +4,7 @@ FRAME_HEIGHT = 720
 DEFAULT_FPS = 30.0
 
 # Model paths and detection thresholds
-MODEL_PATH = "models/raptors.pt"
+MODEL_PATH = "yolo11n.pt"
 DETECTOR_PATH = "models/bird_detector.pt"
 CLASSIFIER_PATH = "models/species_classifier.pt"
 DETECTOR_CONFIDENCE = 0.25

@@ -87,10 +87,10 @@ class TwoStageModel:
 
 
 def load_model(model_path: str = None):
+    if model_path == "two-stage":
+        return TwoStageModel(config.DETECTOR_PATH, config.CLASSIFIER_PATH), False
     if model_path is None:
-        if os.path.exists(config.DETECTOR_PATH) and os.path.exists(config.CLASSIFIER_PATH):
-            return TwoStageModel(config.DETECTOR_PATH, config.CLASSIFIER_PATH), False
-        model_path = config.DETECTOR_PATH if os.path.isfile(config.DETECTOR_PATH) else config.MODEL_PATH
+        model_path = config.MODEL_PATH
     from ultralytics import YOLO
     model = YOLO(model_path)
     is_coco = model.names.get(config.COCO_BIRD_CLASS) == "bird"
