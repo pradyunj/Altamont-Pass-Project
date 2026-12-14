@@ -386,28 +386,40 @@ def tiled_birds(model, is_coco, source):
     return kept
 
 
+def motion_windows(mask, source_shape):
+    """Choose up to three native crops, skipping motion already well inside a crop."""
+    height, width = source_shape[:2]
+    sx, sy = width / mask.shape[1], height / mask.shape[0]
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    blobs = sorted(map(cv2.boundingRect, contours), key=lambda box: -box[2] * box[3])
+    windows = []
+    for x, y, w, h in blobs:
+        if w * h < 9:
+            break
+        if any(left + 16 <= x*sx and (x+w)*sx <= right - 16
+               and top + 16 <= y*sy and (y+h)*sy <= bottom - 16
+               for left, top, right, bottom in windows):
+            continue
+        cw = min(width, max(320, int(w * sx * 2.5)))
+        ch = min(height, max(320, int(h * sy * 2.5)))
+        left = max(0, min(width - cw, int((x + w/2) * sx - cw/2)))
+        top = max(0, min(height - ch, int((y + h/2) * sy - ch/2)))
+        window = left, top, left + cw, top + ch
+        if window == (0, 0, width, height) or window in windows:
+            continue
+        windows.append(window)
+        if len(windows) == 3:
+            break
+    return windows
+
+
 def motion_roi_birds(model, is_coco, source, mask, resized_frame):
-    """Run full-frame detection plus native-resolution crops around up to 3 moving sky blobs."""
+    """Run full-frame detection plus native crops around moving objects."""
     candidates = list(find_birds(model, is_coco, resized_frame))
     src_h, src_w = source.shape[:2]
-    mask_h, mask_w = mask.shape[:2]
-    sx_src, sy_src = src_w / mask_w, src_h / mask_h
     sx_out, sy_out = config.FRAME_WIDTH / src_w, config.FRAME_HEIGHT / src_h
-
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    blobs = sorted((cv2.boundingRect(c) for c in contours), key=lambda b: -(b[2] * b[3]))[:3]
-    for mx, my, mw, mh in blobs:
-        if mw * mh < 9:
-            continue
-        cx = (mx + mw / 2) * sx_src
-        cy = (my + mh / 2) * sy_src
-        crop_w = max(320, int(mw * sx_src * 2.5))
-        crop_h = max(320, int(mh * sy_src * 2.5))
-        left = max(0, min(src_w - crop_w, int(cx - crop_w / 2)))
-        top = max(0, min(src_h - crop_h, int(cy - crop_h / 2)))
-        crop = source[top:min(src_h, top + crop_h), left:min(src_w, left + crop_w)]
-        if crop.size == 0:
-            continue
+    for left, top, right, bottom in motion_windows(mask, source.shape):
+        crop = source[top:bottom, left:right]
         for bird in find_birds(model, is_coco, crop):
             x, y, w, h = bird["bbox"]
             box = (round((left + x) * sx_out), round((top + y) * sy_out),
