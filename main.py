@@ -31,20 +31,20 @@ WINDOW_NAME = "Altamont Pass"
 
 
 def get_args():
-    parser = argparse.ArgumentParser(description="Raptor detection and turbine curtailment monitor")
-    parser.add_argument("source", help="video file, camera number, or 'webcam'")
-    parser.add_argument("--model", help="a single YOLO model (default: the two-stage detector and classifier if trained)")
-    parser.add_argument("--every", type=int, default=5, help="maximum frame interval between detections")
+    parser = argparse.ArgumentParser(description="Altamont Pass bird tracker")
+    parser.add_argument("source", nargs="?", default="demo", help="video file, camera index, 'webcam', or 'demo'")
+    parser.add_argument("--model", help="path to a single YOLO model")
+    parser.add_argument("--every", type=int, default=5, help="run detector every N frames")
     parser.add_argument("--tracker", default="MIL", choices=["MIL", "CSRT", "KCF", "MOSSE"])
-    parser.add_argument("--serial", help="serial port for the pitch microcontroller")
-    parser.add_argument("--log", help="where to save the telemetry CSV")
+    parser.add_argument("--serial", help="serial port for hardware controller")
+    parser.add_argument("--log", help="output CSV path")
     parser.add_argument("--max-frames", type=int, default=0)
-    parser.add_argument("--headless", action="store_true", help="don't open a window")
-    parser.add_argument("--turbine", type=int, nargs=3, metavar=("X", "Y", "RADIUS"), help="hub position and blade length in pixels")
-    parser.add_argument("--pick-turbine", action="store_true", help="click the hub, then a blade tip, on the first frame")
-    parser.add_argument("--ui-scale", type=int, default=2 if sys.platform == "darwin" else 1, help="2 for sharp text on Retina/HiDPI screens")
-    parser.add_argument("--tiles", action="store_true", help="detect in overlapping native crops")
-    parser.add_argument("--stabilize", action="store_true", help="align small camera shifts")
+    parser.add_argument("--headless", action="store_true", help="run without opening a window")
+    parser.add_argument("--turbine", type=int, nargs=3, metavar=("X", "Y", "RADIUS"), help="hub x, y and blade radius")
+    parser.add_argument("--pick-turbine", action="store_true", help="click hub and blade tip on first frame")
+    parser.add_argument("--ui-scale", type=int, default=2 if sys.platform == "darwin" else 1, help="2 for retina displays")
+    parser.add_argument("--tiles", action="store_true", help="run tiled detection on large frames")
+    parser.add_argument("--stabilize", action="store_true", help="stabilize camera shake")
     return parser.parse_args()
 
 
