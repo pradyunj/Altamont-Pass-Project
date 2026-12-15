@@ -1,4 +1,4 @@
-"""Score one reviewed crossing or a reviewed quiet stretch per telemetry CSV."""
+"""Compare crop placement or score warnings from reviewed telemetry."""
 import argparse
 import csv
 import json
@@ -103,15 +103,93 @@ def synthetic():
                       "clips with false warnings", sum(v > 0 for v in counts))
 
 
+def grid_windows(windows, shape, phase):
+    """Keep crop dimensions and count, moving the centers to a rotating 4×3 grid."""
+    height, width = shape[:2]
+    for i, (left, top, right, bottom) in enumerate(windows):
+        row, col = divmod((phase + 5*i) % 12, 4)
+        w, h = right - left, bottom - top
+        x = round((width - w) * col / 3)
+        y = round((height - h) * row / 2)
+        yield x, y, x+w, y+h
+
+
+def covered(boxes, windows):
+    """Count each annotation once, even if multiple windows contain it."""
+    windows = list(windows)
+    return sum(any(l <= x and t <= y and r >= u and b >= v
+                   for l, t, r, b in windows) for x, y, u, v in boxes)
+
+
+def compare_crops(folder):
+    """Read native motion masks and same-stem pixel xyxy labels: clip_frame.png/.txt."""
+    import cv2
+    import numpy as np
+    from model import motion_windows
+
+    clips = {}
+    calls = frames = 0
+    seen = set()
+    for path in sorted(folder.glob("*.png")):
+        clip, _, frame = path.stem.rpartition("_")
+        if not clip or not frame.isdecimal() or (clip, int(frame)) in seen:
+            raise ValueError("Expected unique clip_frame.png names")
+        seen.add((clip, int(frame)))
+        mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if mask is None:
+            raise ValueError(f"Unreadable mask: {path.name}")
+        h, w = mask.shape
+        boxes = []
+        for line in path.with_suffix(".txt").read_text().splitlines():
+            x, y, u, v = map(float, line.split())
+            if not (0 <= x < u <= w and 0 <= y < v <= h):
+                raise ValueError(f"Invalid annotation for {path.name}")
+            boxes.append((x, y, u, v))
+        windows = motion_windows(mask, mask.shape)
+        frames += 1
+        calls += len(windows)
+        # Average all start phases instead of selecting a favorable grid alignment.
+        counts = clips.setdefault(clip, np.zeros(14, dtype=int))
+        counts[0] += len(boxes)
+        counts[1] += covered(boxes, windows)
+        for phase in range(12):
+            grid = grid_windows(windows, mask.shape, phase + int(frame))
+            counts[2+phase] += covered(boxes, grid)
+
+    rows = np.array([c for c in clips.values() if c[0]])
+    if not len(rows):
+        raise ValueError("No annotated birds")
+    totals = rows.sum(axis=0)
+    delta = rows[:, 1] - rows[:, 2:].mean(axis=1)
+    result = dict(clips=len(clips), positive_clips=len(rows), frames=frames,
+                  boxes=int(totals[0]), crops_per_method=calls, motion=int(totals[1]),
+                  grid_by_phase=totals[2:].tolist(), grid_mean=float(totals[2:].mean()),
+                  motion_wins=int(sum(delta > 0)), ties=int(sum(delta == 0)),
+                  gain_pp=100*delta.sum()/totals[0])
+    if len(rows) > 1:
+        # Paired cluster bootstrap: keep all frames and phases of a clip together.
+        rng = np.random.default_rng(415)
+        draws = rng.integers(len(rows), size=(2000, len(rows)))
+        gains = 100*delta[draws].sum(axis=1)/rows[draws, 0].sum(axis=1)
+        result["gain_95pct_pp"] = np.percentile(gains, [2.5, 97.5]).tolist()
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, nargs="?")
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
     mode.add_argument("--synthetic", action="store_true", help="compare warning delays on simulated flights")
     mode.add_argument("--quiet", action="store_true", help="reviewed clip with no projected entry")
     mode.add_argument("--entry", type=float, help="first projected crossing, in seconds")
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
     args = parser.parse_args()
+    if args.crops:
+        if args.log or args.track is not None:
+            parser.error("Crop comparison takes no telemetry or track")
+        print(json.dumps(compare_crops(args.crops), indent=2))
+        raise SystemExit
     if args.synthetic:
         if args.log or args.track is not None:
             parser.error("Synthetic checks take no file or track")

@@ -4,8 +4,46 @@ from unittest.mock import patch
 
 import numpy as np
 
-from research import score
+from research import compare_crops, covered, grid_windows, score
 from model import motion_roi_birds, motion_windows
+
+
+class GridTests(unittest.TestCase):
+    def test_rotating_grid_preserves_cost_and_visits_all_positions(self):
+        windows = [(0, 0, 320, 320), (45, 49, 565, 460), (60, 80, 400, 400)]
+        locations = set()
+        for phase in range(12):
+            grid = list(grid_windows(windows, (720, 1280), phase))
+            locations.add(grid[0][:2])
+            for (x, y, u, v), (a, b, c, d) in zip(grid, windows, strict=True):
+                self.assertEqual((u-x, v-y), (c-a, d-b))
+                self.assertTrue(0 <= x < u <= 1280 and 0 <= y < v <= 720)
+        self.assertEqual(len(locations), 12)
+
+    def test_partial_boxes_and_duplicate_views(self):
+        boxes = [(0, 0, 20, 10), (60, 60, 110, 90)]
+        self.assertEqual(covered(boxes, [(0, 0, 100, 100)] * 2), 1)
+
+    def test_empty_motion_and_missing_labels(self):
+        import cv2
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            mask = np.zeros((720, 1280), np.uint8)
+            cv2.imwrite(str(folder/'quiet_0.png'), mask)
+            with self.assertRaises(FileNotFoundError):
+                compare_crops(folder)
+            (folder/'quiet_0.txt').write_text("20 20 30 30")
+            mask[20:30, 20:30] = 255
+            cv2.imwrite(str(folder/'moving_1.png'), mask)
+            (folder/'moving_1.txt').write_text("20 20 30 30")
+            result = compare_crops(folder)
+            self.assertEqual((result['boxes'], result['motion'], result['crops_per_method']), (2, 1, 1))
+            self.assertAlmostEqual(result['grid_mean'], 1/12)
+            self.assertEqual(result['ties'], 1)
+            self.assertTrue(0 <= result['gain_95pct_pp'][0] <= result['gain_pp'])
 
 
 class CropTests(unittest.TestCase):
