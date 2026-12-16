@@ -121,30 +121,150 @@ def covered(boxes, windows):
                    for l, t, r, b in windows) for x, y, u, v in boxes)
 
 
-def compare_crops(folder):
-    """Read native motion masks and same-stem pixel xyxy labels: clip_frame.png/.txt."""
+def crop_predictions(image, full, windows, detect):
+    """Return native-frame boxes after merging full and zoomed views."""
+    from model import compute_iou
+
+    candidates = list(full)
+    for left, top, right, bottom in windows:
+        for bird in detect(image[top:bottom, left:right]):
+            x, y, w, h = bird["bbox"]
+            candidates.append(dict(bird, bbox=(x+left, y+top, w, h)))
+    kept = []
+    for bird in sorted(candidates, key=lambda b: -b["conf"]):
+        if all(compute_iou(bird["bbox"], other["bbox"]) < .45 for other in kept):
+            kept.append(bird)
+    return kept
+
+
+def match_boxes(birds, boxes):
+    """One-to-one matches in confidence order at IoU >= 0.5."""
+    from model import compute_iou
+
+    remaining = [(x, y, u-x, v-y) for x, y, u, v in boxes]
+    for bird in sorted(birds, key=lambda b: -b["conf"]):
+        if not remaining:
+            break
+        overlap = [compute_iou(bird["bbox"], box) for box in remaining]
+        if max(overlap) >= .5:
+            remaining.pop(overlap.index(max(overlap)))
+    hits = len(boxes) - len(remaining)
+    return hits, len(birds) - hits, len(remaining)
+
+
+def replay_detector(folder, weights, stride):
+    """Use only local MP4s. Share one full pass and alternate crop timing order."""
+    import hashlib
+    import time
     import cv2
     import numpy as np
-    from model import motion_windows
+    from model import load_model, find_birds, motion_windows
 
-    clips = {}
+    if not weights.is_file() or weights.suffix != ".pt" or stride < 1:
+        raise ValueError("Use a local .pt detector and a positive stride")
+    import torch
+    detector, coco = load_model(str(weights))
+    detector.add_callback("on_predict_start", lambda _: torch.set_num_threads(3))
+    if not coco and detector.names != {0: "bird"}:
+        raise ValueError("Expected a COCO or single bird detector")
+
+    def detect(image):
+        return find_birds(detector, coco, image)
+
+    totals = {key: np.zeros(3, dtype=int) for key in ("full", "motion", "grid")}
+    times = {key: [] for key in totals}
     calls = frames = 0
+    clips = {}
+    for clip, index, mask, boxes in annotations(folder, stride):
+        if clip not in clips:
+            clips[clip] = []
+        clips[clip].append((index, mask, boxes))
+    if not clips:
+        raise ValueError("No sampled frames")
+
+    for offset, (clip, samples) in enumerate(sorted(clips.items())):
+        path = folder / (clip + ".mp4")
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        cap = cv2.VideoCapture(str(path.resolve()))
+        pos = -1
+        try:
+            for index, mask, boxes in sorted(samples, key=lambda item: item[0]):
+                while pos < index:
+                    if not cap.grab():
+                        raise ValueError("Video ended before the annotated frame")
+                    pos += 1
+                ok, image = cap.retrieve()
+                if not ok or image.shape[:2] != mask.shape:
+                    raise ValueError("Frame and mask must match")
+                if frames == 0:
+                    detect(image)
+                windows = motion_windows(mask, image.shape)
+                grid = list(grid_windows(windows, image.shape, index + offset))
+                calls += len(windows)
+                start = time.perf_counter()
+                full = detect(image)
+                full_ms = 1000 * (time.perf_counter() - start)
+                times["full"].append(full_ms)
+                totals["full"] += match_boxes(crop_predictions(image, full, [], detect), boxes)
+                methods = [("motion", windows), ("grid", grid)]
+                for key, crops in methods[::1 if frames % 2 == 0 else -1]:
+                    start = time.perf_counter()
+                    birds = crop_predictions(image, full, crops, detect)
+                    times[key].append(full_ms + 1000 * (time.perf_counter() - start))
+                    totals[key] += match_boxes(birds, boxes)
+                frames += 1
+        finally:
+            cap.release()
+
+    result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls,
+                  sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
+    for key, (tp, fp, fn) in totals.items():
+        result[key] = dict(tp=int(tp), fp=int(fp), fn=int(fn),
+                           median_ms=float(np.median(times[key])),
+                           p95_ms=float(np.percentile(times[key], 95)))
+    return result
+
+
+def annotations(folder, stride=1):
+    """Sample every Nth labeled frame per clip, starting with the first."""
+    indices = {}
     seen = set()
     for path in sorted(folder.glob("*.png")):
         clip, _, frame = path.stem.rpartition("_")
         if not clip or not frame.isdecimal() or (clip, int(frame)) in seen:
             raise ValueError("Expected unique clip_frame.png names")
         seen.add((clip, int(frame)))
-        mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-        if mask is None:
-            raise ValueError(f"Unreadable mask: {path.name}")
-        h, w = mask.shape
-        boxes = []
-        for line in path.with_suffix(".txt").read_text().splitlines():
-            x, y, u, v = map(float, line.split())
-            if not (0 <= x < u <= w and 0 <= y < v <= h):
-                raise ValueError(f"Invalid annotation for {path.name}")
-            boxes.append((x, y, u, v))
+        indices.setdefault(clip, []).append((int(frame), path))
+    for clip, entries in indices.items():
+        for frame, path in sorted(entries)[::stride]:
+            mask, boxes = read_sample(path)
+            yield clip, frame, mask, boxes
+
+
+def read_sample(path):
+    import cv2
+    mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        raise ValueError(f"Unreadable mask: {path.name}")
+    h, w = mask.shape
+    boxes = []
+    for line in path.with_suffix(".txt").read_text().splitlines():
+        x, y, u, v = map(float, line.split())
+        if not (0 <= x < u <= w and 0 <= y < v <= h):
+            raise ValueError(f"Invalid annotation for {path.name}")
+        boxes.append((x, y, u, v))
+    return mask, boxes
+
+
+def compare_crops(folder):
+    """Read native motion masks and same-stem pixel xyxy labels: clip_frame.png/.txt."""
+    import numpy as np
+    from model import motion_windows
+
+    clips = {}
+    calls = frames = 0
+    for clip, frame, mask, boxes in annotations(folder):
         windows = motion_windows(mask, mask.shape)
         frames += 1
         calls += len(windows)
@@ -184,11 +304,19 @@ if __name__ == "__main__":
     mode.add_argument("--quiet", action="store_true", help="reviewed clip with no projected entry")
     mode.add_argument("--entry", type=float, help="first projected crossing, in seconds")
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
+    parser.add_argument("--weights", type=Path, help="local .pt for paired --crops video replay")
+    parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
     args = parser.parse_args()
+    if (args.weights and not args.crops) or (args.stride is not None and not args.weights):
+        parser.error("Use --crops DIR --weights FILE [--stride N]")
     if args.crops:
         if args.log or args.track is not None:
             parser.error("Crop comparison takes no telemetry or track")
-        print(json.dumps(compare_crops(args.crops), indent=2))
+        if args.weights:
+            result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride)
+        else:
+            result = compare_crops(args.crops)
+        print(json.dumps(result, indent=2))
         raise SystemExit
     if args.synthetic:
         if args.log or args.track is not None:

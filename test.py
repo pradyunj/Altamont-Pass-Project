@@ -4,8 +4,38 @@ from unittest.mock import patch
 
 import numpy as np
 
-from research import compare_crops, covered, grid_windows, score
+from research import annotations, crop_predictions, match_boxes, compare_crops, covered, grid_windows, score
 from model import motion_roi_birds, motion_windows
+
+
+class ReplayTests(unittest.TestCase):
+    def test_duplicate_and_borderline_matches(self):
+        boxes = [(10, 20, 30, 40)]
+        half = dict(bbox=(10, 20, 10, 20), conf=.8)
+        self.assertEqual(match_boxes([half, half], boxes), (1, 1, 0))
+        self.assertEqual(match_boxes([half], []), (0, 1, 0))
+        self.assertEqual(match_boxes([], boxes), (0, 0, 1))
+
+    def test_crop_box_maps_back_before_suppression(self):
+        image = np.zeros((80, 160, 3), np.uint8)
+        full = [dict(bbox=(100, 45, 12, 12), conf=.6)]
+        def detect(crop):
+            self.assertEqual(crop.shape, (40, 60, 3))
+            return [dict(bbox=(10, 5, 12, 12), conf=.9)]
+        merged = crop_predictions(image, full, [(90, 40, 150, 80)], detect)
+        self.assertEqual(merged, [dict(bbox=(100, 45, 12, 12), conf=.9)])
+        self.assertEqual(full[0]["conf"], .6)
+
+    def test_numeric_sampling_resets_per_clip(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ["a_10", "a_2", "a_9", "b_3"]:
+                (folder / (name + ".png")).touch()
+            with patch("research.read_sample", return_value=(None, [])):
+                selected = [(c, i) for c, i, _, _ in annotations(folder, 2)]
+            self.assertEqual(selected, [("a", 2), ("a", 10), ("b", 3)])
 
 
 class GridTests(unittest.TestCase):
