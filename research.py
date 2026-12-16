@@ -152,6 +152,32 @@ def match_boxes(birds, boxes):
     return hits, len(birds) - hits, len(remaining)
 
 
+def single_window(mask):
+    """Prefer compact motion to large sweeps or thin edges. No labels or future frames."""
+    import cv2
+
+    height, width = mask.shape
+    side = min(320, height, width)
+    if side == min(height, width) and height == width:
+        return []
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = 0
+    window = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if w*h < 9 or max(w, h) > side // 2:
+            continue
+        # Reward filled silhouettes, penalize extreme aspect ratios, cap the size bonus.
+        fill = (cv2.contourArea(contour) + 1) / (w*h)
+        rank = fill * min(w, h) / max(w, h) * min(32, math.sqrt(w*h))
+        if rank > best:
+            best = rank
+            left = min(width - side, max(0, x + (w - side)//2))
+            top = min(height - side, max(0, y + (h - side)//2))
+            window = [(left, top, left + side, top + side)]
+    return window
+
+
 def replay_detector(folder, weights, stride):
     """Use only local MP4s. Share one full pass and alternate crop timing order."""
     import hashlib
@@ -171,9 +197,10 @@ def replay_detector(folder, weights, stride):
     def detect(image):
         return find_birds(detector, coco, image)
 
-    totals = {key: np.zeros(3, dtype=int) for key in ("full", "motion", "grid")}
+    totals = {key: np.zeros(3, dtype=int) for key in ("full", "motion", "grid", "largest", "compact")}
     times = {key: [] for key in totals}
-    calls = frames = 0
+    calls = {key: 0 for key in totals}
+    frames = 0
     clips = {}
     for clip, index, mask, boxes in annotations(folder, stride):
         if clip not in clips:
@@ -201,14 +228,16 @@ def replay_detector(folder, weights, stride):
                     detect(image)
                 windows = motion_windows(mask, image.shape)
                 grid = list(grid_windows(windows, image.shape, index + offset))
-                calls += len(windows)
+                compact = single_window(mask)
                 start = time.perf_counter()
                 full = detect(image)
                 full_ms = 1000 * (time.perf_counter() - start)
                 times["full"].append(full_ms)
                 totals["full"] += match_boxes(crop_predictions(image, full, [], detect), boxes)
-                methods = [("motion", windows), ("grid", grid)]
+                methods = [("motion", windows), ("grid", grid),
+                           ("largest", windows[:1]), ("compact", compact)]
                 for key, crops in methods[::1 if frames % 2 == 0 else -1]:
+                    calls[key] += len(crops)
                     start = time.perf_counter()
                     birds = crop_predictions(image, full, crops, detect)
                     times[key].append(full_ms + 1000 * (time.perf_counter() - start))
@@ -217,10 +246,10 @@ def replay_detector(folder, weights, stride):
         finally:
             cap.release()
 
-    result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls,
+    result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls["motion"],
                   sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
     for key, (tp, fp, fn) in totals.items():
-        result[key] = dict(tp=int(tp), fp=int(fp), fn=int(fn),
+        result[key] = dict(tp=int(tp), fp=int(fp), fn=int(fn), extra_calls=calls[key],
                            median_ms=float(np.median(times[key])),
                            p95_ms=float(np.percentile(times[key], 95)))
     return result

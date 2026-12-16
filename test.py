@@ -4,8 +4,33 @@ from unittest.mock import patch
 
 import numpy as np
 
-from research import annotations, crop_predictions, match_boxes, compare_crops, covered, grid_windows, score
+from research import (annotations, compare_crops, covered, crop_predictions,
+                      grid_windows, match_boxes, score, single_window)
 from model import motion_roi_birds, motion_windows
+
+
+class SingleWindowTests(unittest.TestCase):
+    def test_compact_motion_beats_a_longer_edge(self):
+        mask = np.zeros((720, 1280), np.uint8)
+        mask[200:205, 200:320] = 255
+        mask[400:412, 900:912] = 255
+        left, top, right, bottom = single_window(mask)[0]
+        self.assertTrue(left <= 900 < right and top <= 400 < bottom)
+        self.assertEqual((right-left, bottom-top), (320, 320))
+        self.assertLess(320, left)
+
+    def test_skip_noise_and_camera_sweeps(self):
+        mask = np.zeros((720, 1280), np.uint8)
+        mask[10:12, 20:22] = 255
+        self.assertEqual(single_window(mask), [])
+        mask.fill(255)
+        self.assertEqual(single_window(mask), [])
+
+    def test_one_crop_at_the_border(self):
+        mask = np.zeros((720, 1280), np.uint8)
+        mask[-15:, -15:] = 255
+        mask[:5, :5] = 255
+        self.assertEqual(single_window(mask), [(960, 400, 1280, 720)])
 
 
 class ReplayTests(unittest.TestCase):
