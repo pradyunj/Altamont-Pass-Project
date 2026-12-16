@@ -83,7 +83,8 @@ class TwoStageModel:
         self.names = dict(config.TAXONOMY)
 
     def predict(self, source, verbose=False):
-        return self.detector.predict(source=source, verbose=verbose, imgsz=config.DETECTOR_SIZE, conf=config.DETECTOR_CONFIDENCE)
+        size = infer_size(source, config.DETECTOR_SIZE) if isinstance(source, np.ndarray) else config.DETECTOR_SIZE
+        return self.detector.predict(source=source, verbose=verbose, imgsz=size, conf=config.DETECTOR_CONFIDENCE)
 
 
 def load_model(model_path: str = None):
@@ -143,16 +144,24 @@ def find_birds_two_stage(model: TwoStageModel, frame) -> list:
     return birds
 
 
+def infer_size(frame, max_size: int) -> int:
+    side = max(frame.shape[:2])
+    return min(max_size, max(320, ((side + 31) // 32) * 32))
+
+
 def find_birds(model, is_coco: bool, frame) -> list:
     if isinstance(model, TwoStageModel):
         return find_birds_two_stage(model, frame)
     generic = model.names == {0: "bird"}
     if generic:
-        results = model.predict(source=frame, verbose=False, imgsz=config.DETECTOR_SIZE, conf=config.DETECTOR_CONFIDENCE)
+        size = infer_size(frame, config.DETECTOR_SIZE) if isinstance(frame, np.ndarray) else config.DETECTOR_SIZE
+        results = model.predict(source=frame, verbose=False, imgsz=size, conf=config.DETECTOR_CONFIDENCE)
     elif is_coco:
-        results = model.predict(source=frame, verbose=False, imgsz=config.INFERENCE_SIZE, conf=config.CONFIDENCE_THRESHOLD, classes=[config.COCO_BIRD_CLASS])
+        size = infer_size(frame, config.INFERENCE_SIZE) if isinstance(frame, np.ndarray) else config.INFERENCE_SIZE
+        results = model.predict(source=frame, verbose=False, imgsz=size, conf=config.CONFIDENCE_THRESHOLD, classes=[config.COCO_BIRD_CLASS])
     else:
-        results = model.predict(source=frame, verbose=False, imgsz=config.INFERENCE_SIZE, conf=min(config.CLASS_CONFIDENCE.values()))
+        size = infer_size(frame, config.INFERENCE_SIZE) if isinstance(frame, np.ndarray) else config.INFERENCE_SIZE
+        results = model.predict(source=frame, verbose=False, imgsz=size, conf=min(config.CLASS_CONFIDENCE.values()))
 
     boxes = results[0].boxes
     if len(boxes) == 0:
