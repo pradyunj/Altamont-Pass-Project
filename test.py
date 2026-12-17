@@ -10,6 +10,28 @@ from model import find_birds, motion_roi_birds, motion_windows
 
 
 class SingleWindowTests(unittest.TestCase):
+    def test_selective_crop_needs_distinct_competitive_motion(self):
+        mask = np.zeros((720, 1280), np.uint8)
+        mask[200:220, 200:220] = 255
+        mask[200:220, 260:280] = 255
+        mask[400:405, 900:905] = 255
+        first = single_window(mask)
+        self.assertEqual(single_window(mask, second=True), first)
+        mask[400:419, 900:919] = 255
+        pair = single_window(mask, second=True)
+        self.assertEqual(pair[:1], first)
+        self.assertEqual(len(pair), 2)
+        self.assertTrue(pair[1][0] <= 900 < pair[1][2])
+
+    def test_size_counts_follow_unique_enclosed_labels(self):
+        boxes = [(0, 0, 15, 8), (20, 0, 36, 10), (40, 0, 72, 8), (90, 0, 110, 9)]
+        sizes = {}
+        bird = dict(bbox=(20, 0, 16, 10), conf=.7)
+        match_boxes([bird], boxes, [(0, 0, 100, 100)] * 2, sizes)
+        self.assertEqual(sizes, {"under16": {"labels": 1, "misses": 1},
+                                 "16to31": {"labels": 1, "misses": 0},
+                                 "32plus": {"labels": 1, "misses": 1}})
+
     def test_compact_motion_beats_a_longer_edge(self):
         mask = np.zeros((720, 1280), np.uint8)
         mask[200:205, 200:320] = 255

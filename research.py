@@ -137,7 +137,7 @@ def crop_predictions(image, full, windows, detect):
     return kept
 
 
-def match_boxes(birds, boxes, windows=None):
+def match_boxes(birds, boxes, windows=None, sizes=None):
     """One-to-one matches in confidence order at IoU >= 0.5."""
     from model import compute_iou
 
@@ -154,12 +154,20 @@ def match_boxes(birds, boxes, windows=None):
     if windows is None:
         return counts
     # Stratify after matching so a partial bird cannot steal a second match.
+    if sizes is not None:
+        for i, (x, y, u, v) in enumerate(boxes):
+            if covered([boxes[i]], windows):
+                side = max(u-x, v-y)
+                group = "under16" if side < 16 else "16to31" if side < 32 else "32plus"
+                bucket = sizes.setdefault(group, {"labels": 0, "misses": 0})
+                bucket["labels"] += 1
+                bucket["misses"] += int(i in remaining)
     inside = covered(boxes, windows)
     missed_inside = covered((boxes[i] for i in remaining), windows)
     return (*counts, inside, missed_inside)
 
 
-def single_window(mask):
+def single_window(mask, *, second=False):
     """Prefer compact motion to large sweeps or thin edges. No labels or future frames."""
     import cv2
 
@@ -168,8 +176,7 @@ def single_window(mask):
     if side == min(height, width) and height == width:
         return []
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best = 0
-    window = []
+    candidates = []
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
         if w*h < 9 or max(w, h) > side // 2:
@@ -177,12 +184,23 @@ def single_window(mask):
         # Reward filled silhouettes, penalize extreme aspect ratios, cap the size bonus.
         fill = (cv2.contourArea(contour) + 1) / (w*h)
         rank = fill * min(w, h) / max(w, h) * min(32, math.sqrt(w*h))
-        if rank > best:
-            best = rank
-            left = min(width - side, max(0, x + (w - side)//2))
-            top = min(height - side, max(0, y + (h - side)//2))
-            window = [(left, top, left + side, top + side)]
-    return window
+        left = min(width - side, max(0, x + (w - side)//2))
+        top = min(height - side, max(0, y + (h - side)//2))
+        candidates.append((rank, (left, top, left + side, top + side)))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda pair: -pair[0])
+    best, first = candidates[0]
+    if second:
+        l, t, r, b = first
+        for rank, other in candidates[1:]:
+            if rank < .8 * best:
+                break
+            x, y, u, v = other
+            overlap = max(0, min(r, u)-max(l, x)) * max(0, min(b, v)-max(t, y))
+            if overlap <= side * side / 4:
+                return [first, other]
+    return [first]
 
 
 def replay_detector(folder, weights, stride, sweep=False):
@@ -208,8 +226,9 @@ def replay_detector(folder, weights, stride, sweep=False):
     sizes = (320, 512, 640, 832)
     if sweep and coco:
         raise ValueError("Use single-class bird weights for the size sweep")
-    keys = ("full", *sizes) if sweep else ("full", "motion", "grid", "largest", "compact")
+    keys = ("full", *sizes) if sweep else ("full", "motion", "grid", "largest", "compact", "selective")
     totals = {key: np.zeros(5, dtype=int) for key in keys}
+    by_size = {key: {} for key in keys}
     times = {key: [] for key in totals}
     calls = {key: 0 for key in totals}
     frames = 0
@@ -238,7 +257,8 @@ def replay_detector(folder, weights, stride, sweep=False):
                     raise ValueError("Frame and mask must match")
                 if frames == 0:
                     detect(image)
-                compact = single_window(mask)
+                selective = single_window(mask, second=not sweep)
+                compact = selective[:1]
                 start = time.perf_counter()
                 full = detect(image)
                 full_ms = 1000 * (time.perf_counter() - start)
@@ -252,7 +272,8 @@ def replay_detector(folder, weights, stride, sweep=False):
                     windows = motion_windows(mask, image.shape)
                     grid = list(grid_windows(windows, image.shape, index + offset))
                     methods = [("motion", windows), ("grid", grid),
-                               ("largest", windows[:1]), ("compact", compact)]
+                               ("largest", windows[:1]), ("compact", compact),
+                               ("selective", selective)]
                     if frames % 2:
                         methods.reverse()
                 for key, crops in methods:
@@ -261,7 +282,7 @@ def replay_detector(folder, weights, stride, sweep=False):
                     start = time.perf_counter()
                     birds = crop_predictions(image, full, crops, crop_detect)
                     times[key].append(full_ms + 1000 * (time.perf_counter() - start))
-                    totals[key] += match_boxes(birds, boxes, crops)
+                    totals[key] += match_boxes(birds, boxes, crops, by_size[key])
                 frames += 1
         finally:
             cap.release()
@@ -273,7 +294,7 @@ def replay_detector(folder, weights, stride, sweep=False):
                            median_ms=float(np.median(times[key])),
                            p95_ms=float(np.percentile(times[key], 95)))
         if key != "full":
-            result[key].update(enclosed=int(inside), missed_enclosed=int(missed),
+            result[key].update(enclosed_by_size=by_size[key], enclosed=int(inside), missed_enclosed=int(missed),
                                missed_not_enclosed=int(fn - missed))
     return result
 
@@ -359,7 +380,13 @@ if __name__ == "__main__":
     parser.add_argument("--weights", type=Path, help="local .pt for paired --crops video replay")
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
     parser.add_argument("--sweep", action="store_true", help="compare compact crop sizes with one-class weights")
+    parser.add_argument("--confidence", type=float, help="offline replay threshold for both full frame and crops")
     args = parser.parse_args()
+    if args.confidence is not None:
+        if not args.weights or not 0 < args.confidence < 1:
+            parser.error("--confidence needs --weights and a value between 0 and 1")
+        import config
+        config.CONFIDENCE_THRESHOLD = config.DETECTOR_CONFIDENCE = args.confidence
     if args.sweep and not args.weights:
         parser.error("--sweep needs --crops and --weights")
     if (args.weights and not args.crops) or (args.stride is not None and not args.weights):
@@ -369,6 +396,8 @@ if __name__ == "__main__":
             parser.error("Crop comparison takes no telemetry or track")
         if args.weights:
             result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride, args.sweep)
+            if args.confidence is not None:
+                result["confidence"] = args.confidence
         else:
             result = compare_crops(args.crops)
         print(json.dumps(result, indent=2))
