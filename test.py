@@ -1,12 +1,12 @@
 """Offline checks. No weights, camera, or serial connection needed."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from research import (annotations, compare_crops, covered, crop_predictions,
                       grid_windows, match_boxes, score, single_window)
-from model import motion_roi_birds, motion_windows
+from model import find_birds, motion_roi_birds, motion_windows
 
 
 class SingleWindowTests(unittest.TestCase):
@@ -34,6 +34,20 @@ class SingleWindowTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_pilot_size_is_local_to_one_call(self):
+        tile = np.zeros((320, 320, 3), np.uint8)
+        pilot = Mock(names={0: "bird"})
+        pilot.predict.return_value = [Mock(boxes=[])]
+        find_birds(pilot, False, tile, pilot_size=832)
+        find_birds(pilot, False, tile)
+        self.assertEqual([c.kwargs["imgsz"] for c in pilot.predict.call_args_list], [832, 320])
+
+    def test_no_sweep_on_stock_weights(self):
+        stock = Mock(names={14: "bird"})
+        with self.assertRaises(ValueError):
+            find_birds(stock, True, np.zeros((320, 320, 3)), pilot_size=832)
+        stock.predict.assert_not_called()
+
     def test_duplicate_and_borderline_matches(self):
         boxes = [(10, 20, 30, 40)]
         half = dict(bbox=(10, 20, 10, 20), conf=.8)

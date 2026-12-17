@@ -178,8 +178,9 @@ def single_window(mask):
     return window
 
 
-def replay_detector(folder, weights, stride):
+def replay_detector(folder, weights, stride, sweep=False):
     """Use only local MP4s. Share one full pass and alternate crop timing order."""
+    from functools import partial
     import hashlib
     import time
     import cv2
@@ -197,7 +198,11 @@ def replay_detector(folder, weights, stride):
     def detect(image):
         return find_birds(detector, coco, image)
 
-    totals = {key: np.zeros(3, dtype=int) for key in ("full", "motion", "grid", "largest", "compact")}
+    sizes = (320, 512, 640, 832)
+    if sweep and coco:
+        raise ValueError("Use single-class bird weights for the size sweep")
+    keys = ("full", *sizes) if sweep else ("full", "motion", "grid", "largest", "compact")
+    totals = {key: np.zeros(3, dtype=int) for key in keys}
     times = {key: [] for key in totals}
     calls = {key: 0 for key in totals}
     frames = 0
@@ -226,27 +231,35 @@ def replay_detector(folder, weights, stride):
                     raise ValueError("Frame and mask must match")
                 if frames == 0:
                     detect(image)
-                windows = motion_windows(mask, image.shape)
-                grid = list(grid_windows(windows, image.shape, index + offset))
                 compact = single_window(mask)
                 start = time.perf_counter()
                 full = detect(image)
                 full_ms = 1000 * (time.perf_counter() - start)
                 times["full"].append(full_ms)
                 totals["full"] += match_boxes(crop_predictions(image, full, [], detect), boxes)
-                methods = [("motion", windows), ("grid", grid),
-                           ("largest", windows[:1]), ("compact", compact)]
-                for key, crops in methods[::1 if frames % 2 == 0 else -1]:
+                if sweep:
+                    # Rotate execution order to spread the cost of switching sizes.
+                    i = frames % len(sizes)
+                    methods = [(size, compact) for size in sizes[i:] + sizes[:i]]
+                else:
+                    windows = motion_windows(mask, image.shape)
+                    grid = list(grid_windows(windows, image.shape, index + offset))
+                    methods = [("motion", windows), ("grid", grid),
+                               ("largest", windows[:1]), ("compact", compact)]
+                    if frames % 2:
+                        methods.reverse()
+                for key, crops in methods:
+                    crop_detect = partial(find_birds, detector, coco, pilot_size=key) if sweep else detect
                     calls[key] += len(crops)
                     start = time.perf_counter()
-                    birds = crop_predictions(image, full, crops, detect)
+                    birds = crop_predictions(image, full, crops, crop_detect)
                     times[key].append(full_ms + 1000 * (time.perf_counter() - start))
                     totals[key] += match_boxes(birds, boxes)
                 frames += 1
         finally:
             cap.release()
 
-    result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls["motion"],
+    result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls[320 if sweep else "motion"],
                   sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
     for key, (tp, fp, fn) in totals.items():
         result[key] = dict(tp=int(tp), fp=int(fp), fn=int(fn), extra_calls=calls[key],
@@ -335,14 +348,17 @@ if __name__ == "__main__":
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
     parser.add_argument("--weights", type=Path, help="local .pt for paired --crops video replay")
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
+    parser.add_argument("--sweep", action="store_true", help="compare compact crop sizes with one-class weights")
     args = parser.parse_args()
+    if args.sweep and not args.weights:
+        parser.error("--sweep needs --crops and --weights")
     if (args.weights and not args.crops) or (args.stride is not None and not args.weights):
         parser.error("Use --crops DIR --weights FILE [--stride N]")
     if args.crops:
         if args.log or args.track is not None:
             parser.error("Crop comparison takes no telemetry or track")
         if args.weights:
-            result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride)
+            result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride, args.sweep)
         else:
             result = compare_crops(args.crops)
         print(json.dumps(result, indent=2))

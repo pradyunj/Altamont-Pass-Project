@@ -149,13 +149,18 @@ def infer_size(frame, max_size: int) -> int:
     return min(max_size, max(320, ((side + 31) // 32) * 32))
 
 
-def find_birds(model, is_coco: bool, frame) -> list:
+def find_birds(model, is_coco: bool, frame, *, pilot_size=None) -> list:
+    if pilot_size is not None:
+        if isinstance(model, TwoStageModel) or model.names != {0: "bird"}:
+            raise ValueError("Pilot sizing requires a single-class bird detector")
+        if pilot_size not in (320, 512, 640, 832):
+            raise ValueError("Unsupported pilot size")
     if isinstance(model, TwoStageModel):
         return find_birds_two_stage(model, frame)
     generic = model.names == {0: "bird"}
     if generic:
         size = infer_size(frame, config.DETECTOR_SIZE) if isinstance(frame, np.ndarray) else config.DETECTOR_SIZE
-        results = model.predict(source=frame, verbose=False, imgsz=size, conf=config.DETECTOR_CONFIDENCE)
+        results = model.predict(source=frame, verbose=False, imgsz=pilot_size or size, conf=config.DETECTOR_CONFIDENCE)
     elif is_coco:
         size = infer_size(frame, config.INFERENCE_SIZE) if isinstance(frame, np.ndarray) else config.INFERENCE_SIZE
         results = model.predict(source=frame, verbose=False, imgsz=size, conf=config.CONFIDENCE_THRESHOLD, classes=[config.COCO_BIRD_CLASS])
