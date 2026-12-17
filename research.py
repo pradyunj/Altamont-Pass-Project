@@ -137,19 +137,26 @@ def crop_predictions(image, full, windows, detect):
     return kept
 
 
-def match_boxes(birds, boxes):
+def match_boxes(birds, boxes, windows=None):
     """One-to-one matches in confidence order at IoU >= 0.5."""
     from model import compute_iou
 
-    remaining = [(x, y, u-x, v-y) for x, y, u, v in boxes]
+    remaining = {i: (x, y, u-x, v-y) for i, (x, y, u, v) in enumerate(boxes)}
     for bird in sorted(birds, key=lambda b: -b["conf"]):
         if not remaining:
             break
-        overlap = [compute_iou(bird["bbox"], box) for box in remaining]
-        if max(overlap) >= .5:
-            remaining.pop(overlap.index(max(overlap)))
+        overlap = {i: compute_iou(bird["bbox"], box) for i, box in remaining.items()}
+        best = max(overlap, key=overlap.get)
+        if overlap[best] >= .5:
+            del remaining[best]
     hits = len(boxes) - len(remaining)
-    return hits, len(birds) - hits, len(remaining)
+    counts = hits, len(birds) - hits, len(remaining)
+    if windows is None:
+        return counts
+    # Stratify after matching so a partial bird cannot steal a second match.
+    inside = covered(boxes, windows)
+    missed_inside = covered((boxes[i] for i in remaining), windows)
+    return (*counts, inside, missed_inside)
 
 
 def single_window(mask):
@@ -202,7 +209,7 @@ def replay_detector(folder, weights, stride, sweep=False):
     if sweep and coco:
         raise ValueError("Use single-class bird weights for the size sweep")
     keys = ("full", *sizes) if sweep else ("full", "motion", "grid", "largest", "compact")
-    totals = {key: np.zeros(3, dtype=int) for key in keys}
+    totals = {key: np.zeros(5, dtype=int) for key in keys}
     times = {key: [] for key in totals}
     calls = {key: 0 for key in totals}
     frames = 0
@@ -236,7 +243,7 @@ def replay_detector(folder, weights, stride, sweep=False):
                 full = detect(image)
                 full_ms = 1000 * (time.perf_counter() - start)
                 times["full"].append(full_ms)
-                totals["full"] += match_boxes(crop_predictions(image, full, [], detect), boxes)
+                totals["full"][:3] += match_boxes(crop_predictions(image, full, [], detect), boxes)
                 if sweep:
                     # Rotate execution order to spread the cost of switching sizes.
                     i = frames % len(sizes)
@@ -254,17 +261,20 @@ def replay_detector(folder, weights, stride, sweep=False):
                     start = time.perf_counter()
                     birds = crop_predictions(image, full, crops, crop_detect)
                     times[key].append(full_ms + 1000 * (time.perf_counter() - start))
-                    totals[key] += match_boxes(birds, boxes)
+                    totals[key] += match_boxes(birds, boxes, crops)
                 frames += 1
         finally:
             cap.release()
 
     result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls[320 if sweep else "motion"],
                   sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
-    for key, (tp, fp, fn) in totals.items():
+    for key, (tp, fp, fn, inside, missed) in totals.items():
         result[key] = dict(tp=int(tp), fp=int(fp), fn=int(fn), extra_calls=calls[key],
                            median_ms=float(np.median(times[key])),
                            p95_ms=float(np.percentile(times[key], 95)))
+        if key != "full":
+            result[key].update(enclosed=int(inside), missed_enclosed=int(missed),
+                               missed_not_enclosed=int(fn - missed))
     return result
 
 

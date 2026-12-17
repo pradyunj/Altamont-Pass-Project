@@ -55,6 +55,13 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(match_boxes([half], []), (0, 1, 0))
         self.assertEqual(match_boxes([], boxes), (0, 0, 1))
 
+    def test_coverage_does_not_reassign_a_partial_match(self):
+        boxes = [(0, 0, 10, 10), (2, 0, 12, 10), (40, 0, 50, 10)]
+        bird = dict(bbox=(2, 0, 10, 10), conf=.9)
+        windows = [(0, 0, 10, 10)] * 2
+        self.assertEqual(match_boxes([bird], boxes, windows), (1, 0, 2, 1, 1))
+        self.assertEqual(match_boxes([bird], boxes, []), (1, 0, 2, 0, 0))
+
     def test_crop_box_maps_back_before_suppression(self):
         image = np.zeros((80, 160, 3), np.uint8)
         full = [dict(bbox=(100, 45, 12, 12), conf=.6)]
