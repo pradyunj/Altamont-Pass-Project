@@ -299,6 +299,132 @@ def replay_detector(folder, weights, stride, sweep=False):
     return result
 
 
+
+class Confirmation:
+    """Count consecutive, spatially matched detections. Never reuse a missed frame."""
+
+    def __init__(self):
+        self.previous = []
+
+    def update(self, birds):
+        from scipy.optimize import linear_sum_assignment
+
+        counts = [1] * len(birds)
+        if self.previous and birds:
+            costs = []
+            for old, _ in self.previous:
+                x, y, w, h = old["bbox"]
+                row = []
+                for new in birds:
+                    a, b, u, v = new["bbox"]
+                    distance = math.hypot(x+w/2-a-u/2, y+h/2-b-v/2)
+                    size = max(w, h, u, v, 1)
+                    gate = max(8, min(40, size))
+                    similar = max(w, h, 1) <= 2*max(u, v, 1) and max(u, v, 1) <= 2*max(w, h, 1)
+                    row.append(distance/gate if similar and distance <= gate else 1e6)
+                costs.append(row)
+            rows, cols = linear_sum_assignment(costs)
+            for i, j in zip(rows, cols):
+                if costs[i][j] < 1e6:
+                    counts[j] = self.previous[i][1]+1
+        self.previous = list(zip(birds, counts))
+        return counts
+
+
+def replay_confirmation(folder, weights):
+    """Score thresholds and persistence on the same low-confidence frame stream."""
+    import hashlib
+    import time
+    import cv2
+    import numpy as np
+    import torch
+    import config
+    from model import MotionGate, load_model, find_birds
+
+    if not weights.is_file() or weights.suffix != ".pt":
+        raise ValueError("Use trusted local .pt weights")
+    detector, coco = load_model(str(weights))
+    if not coco and detector.names != {0: "bird"}:
+        raise ValueError("Expected a COCO or single bird detector")
+    high = .35 if coco else .25
+    keys = ("high", "low", "confirm2", "confirm3", "confirm5", "motion02", "motion10")
+    totals = {key: np.zeros(3, dtype=int) for key in keys}
+    first_delays = {key: [] for key in keys}
+    matched_clips = dict.fromkeys(keys, 0)
+    frames = decoded = 0
+    times = []
+    clips = {}
+    for clip, index, _, boxes in annotations(folder):
+        clips.setdefault(clip, {})[index] = boxes
+    if not clips:
+        raise ValueError("No labeled frames")
+    detector.add_callback("on_predict_start", lambda _: torch.set_num_threads(3))
+    old = config.CONFIDENCE_THRESHOLD, config.DETECTOR_CONFIDENCE
+    config.CONFIDENCE_THRESHOLD = config.DETECTOR_CONFIDENCE = .10
+
+    def detect(image):
+        return find_birds(detector, coco, image)
+
+    try:
+        for clip, labels in sorted(clips.items()):
+            path = folder / (clip + ".mp4")
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            cap = cv2.VideoCapture(str(path.resolve()))
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            gate, history = MotionGate(), Confirmation()
+            first = {}
+            try:
+                if not math.isfinite(fps) or fps <= 0:
+                    raise ValueError("Expected a positive video FPS")
+                for index in range(max(labels)+1):
+                    ok, image = cap.read()
+                    if not ok:
+                        raise ValueError("Video ended before annotated frame")
+                    mask = gate.update(image)
+                    if not decoded:
+                        detect(image)
+                    start = time.perf_counter()
+                    candidates = crop_predictions(image, detect(image), single_window(mask), detect)
+                    counts = history.update(candidates)
+                    times.append(1000*(time.perf_counter()-start))
+                    decoded += 1
+                    if index not in labels:
+                        continue
+                    frames += 1
+                    outputs = {"high": [b for b in candidates if b["conf"] >= high],
+                               "low": candidates}
+                    for n in (2, 3, 5):
+                        outputs[f"confirm{n}"] = [b for b, count in zip(candidates, counts)
+                                                  if b["conf"] >= high or count >= n]
+                    for share in (.02, .10):
+                        outputs[f"motion{round(share*100):02d}"] = [
+                            b for b, count in zip(candidates, counts)
+                            if b["conf"] >= high or (count >= 2 and gate.frames > gate.warmup
+                                                     and gate.moving_share(b["bbox"]) >= share)]
+                    for key, birds in outputs.items():
+                        result = match_boxes(birds, labels[index])
+                        totals[key] += result
+                        if result[0] and key not in first:
+                            first[key] = index/fps
+            finally:
+                cap.release()
+            for key, t in first.items():
+                matched_clips[key] += 1
+                first_delays[key].append(t-first["low"])
+    finally:
+        config.CONFIDENCE_THRESHOLD, config.DETECTOR_CONFIDENCE = old
+    return dict(clips=len(clips), frames=frames, decoded_frames=decoded,
+                median_stream_ms=float(np.median(times)),
+                p95_stream_ms=float(np.percentile(times, 95)),
+                high_threshold=high, low_threshold=.10,
+                sha256=hashlib.sha256(weights.read_bytes()).hexdigest(),
+                methods={key: dict(tp=int(tp), fp=int(fp), fn=int(fn),
+                                   matched_clips=matched_clips[key],
+                                   mean_first_match_delay_s=float(np.mean(first_delays[key])) if first_delays[key] else None)
+                         for key, (tp, fp, fn) in totals.items()})
+
+
 def annotations(folder, stride=1):
     """Sample every Nth labeled frame per clip, starting with the first."""
     indices = {}
@@ -381,7 +507,10 @@ if __name__ == "__main__":
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
     parser.add_argument("--sweep", action="store_true", help="compare compact crop sizes with one-class weights")
     parser.add_argument("--confidence", type=float, help="offline replay threshold for both full frame and crops")
+    parser.add_argument("--temporal", action="store_true", help="compare consecutive confirmation on all frames")
     args = parser.parse_args()
+    if args.temporal and (not args.crops or not args.weights or args.sweep or args.confidence is not None or args.stride is not None):
+        parser.error("--temporal needs --crops and --weights only (fixed thresholds, all frames)")
     if args.confidence is not None:
         if not args.weights or not 0 < args.confidence < 1:
             parser.error("--confidence needs --weights and a value between 0 and 1")
@@ -394,7 +523,9 @@ if __name__ == "__main__":
     if args.crops:
         if args.log or args.track is not None:
             parser.error("Crop comparison takes no telemetry or track")
-        if args.weights:
+        if args.temporal:
+            result = replay_confirmation(args.crops, args.weights)
+        elif args.weights:
             result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride, args.sweep)
             if args.confidence is not None:
                 result["confidence"] = args.confidence

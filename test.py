@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from research import (annotations, compare_crops, covered, crop_predictions,
+from research import (Confirmation, annotations, compare_crops, covered, crop_predictions,
                       grid_windows, match_boxes, score, single_window)
 from model import find_birds, motion_roi_birds, motion_windows
 
@@ -53,6 +53,33 @@ class SingleWindowTests(unittest.TestCase):
         mask[-15:, -15:] = 255
         mask[:5, :5] = 255
         self.assertEqual(single_window(mask), [(960, 400, 1280, 720)])
+
+
+class ConfirmationTests(unittest.TestCase):
+    @staticmethod
+    def bird(x, y=10, size=12):
+        return dict(bbox=(x, y, size, size), conf=.15)
+
+    def test_nearby_bird_builds_evidence_and_gap_resets(self):
+        state = Confirmation()
+        self.assertEqual(state.update([self.bird(20)]), [1])
+        self.assertEqual(state.update([self.bird(25)]), [2])
+        self.assertEqual(state.update([self.bird(30)]), [3])
+        self.assertEqual(state.update([]), [])
+        self.assertEqual(state.update([self.bird(30)]), [1])
+
+    def test_one_previous_box_cannot_confirm_two_birds(self):
+        state = Confirmation()
+        state.update([self.bird(20)])
+        counts = state.update([self.bird(21), self.bird(23)])
+        self.assertEqual(sorted(counts), [1, 2])
+        self.assertEqual(state.update([self.bird(200), self.bird(21, size=60)]), [1, 1])
+
+    def test_reordered_birds_keep_separate_counts(self):
+        state = Confirmation()
+        state.update([self.bird(20)])
+        state.update([self.bird(21), self.bird(200)])
+        self.assertEqual(state.update([self.bird(201), self.bird(22)]), [2, 3])
 
 
 class ReplayTests(unittest.TestCase):
