@@ -5,7 +5,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from research import (Confirmation, annotations, compare_crops, covered, crop_predictions,
-                      grid_windows, match_boxes, score, single_window)
+                      grid_windows, match_boxes, score, single_window,
+                      paired_clip_gain, single_bird_runs, forecast_errors, review_batch)
 from model import find_birds, motion_roi_birds, motion_windows
 
 
@@ -53,6 +54,33 @@ class SingleWindowTests(unittest.TestCase):
         mask[-15:, -15:] = 255
         mask[:5, :5] = 255
         self.assertEqual(single_window(mask), [(960, 400, 1280, 720)])
+
+
+class ForecastTests(unittest.TestCase):
+    def test_only_consecutive_single_labels(self):
+        box = [(0, 0, 10, 10)]
+        labels = {0: box, 1: box, 3: box, 4: [], 5: box, 6: box*2, 7: box}
+        self.assertEqual([[i for i, _ in run] for run in single_bird_runs(labels)],
+                         [[0, 1], [3], [5], [7]])
+
+    def test_linear_baseline_predicts_constant_velocity(self):
+        run = [(i, (10+i*3, 20+i*2)) for i in range(12)]
+        errors = list(forecast_errors(run, 25, (5,)))
+        self.assertEqual(len(errors), 3)
+        for _, (static, linear, kalman, wide) in errors:
+            self.assertAlmostEqual(static, 5*np.sqrt(13))
+            self.assertAlmostEqual(linear, 0)
+            self.assertTrue(np.isfinite(kalman))
+            self.assertLess(wide, kalman)
+
+    def test_bootstrap_respects_empty_and_positive_clips(self):
+        rows = [{"new": [5, 1, 5], "old": [3, 0, 7]},
+                {"new": [0, 4, 0], "old": [0, 1, 0]}]
+        gain = paired_clip_gain(rows, "new", "old")
+        self.assertEqual(gain["recall_gain_pp"], 20)
+        self.assertEqual(gain["recall_gain_95pct_pp"], [20, 20])
+        self.assertEqual(gain["extra_unmatched"], 4)
+        self.assertEqual(gain["improved_clips"], 1)
 
 
 class ConfirmationTests(unittest.TestCase):
@@ -218,6 +246,39 @@ class WarningTests(unittest.TestCase):
         # A dash means the simulated slowdown is still held after a warning.
         return [dict(frame=i+1, time_s=i, curtailing=str(int(bool(s))),
                      threat_ids=s.replace("-", "")) for i, s in enumerate(states)]
+
+    def test_review_batch_pools_hours_and_counts_late_misses(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import csv
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            columns = ["frame", "time_s", "curtailing", "threat_ids"]
+            def write(name, states):
+                with (folder / name).open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=columns)
+                    writer.writeheader()
+                    writer.writerows(self.rows(*states))
+            write("quiet.csv", ["", "2", "-", "", "3", ""])
+            write("early.csv", [""]*10 + ["1"] + [""]*10)
+            write("late.csv", [""]*18 + ["1", "", ""])
+            write("miss.csv", [""]*21)
+            manifest = folder / "review.csv"
+            header = "clip,site_day,log,kind,end_s,entry_s,track_id\n"
+            rows = ("q,a,quiet.csv,quiet,5,,\n"
+                    "e,a,early.csv,entry,20,20,1\n"
+                    "l,b,late.csv,entry,20,20,1\n"
+                    "m,b,miss.csv,entry,20,20,\n")
+            manifest.write_text(header+rows)
+            result = review_batch(manifest, 5)["pooled"]
+            self.assertEqual((result["encounters"], result["misses"], result["late"], result["on_time"]),
+                             (3, 1, 1, 1))
+            self.assertEqual(result["false_starts_per_hour"], 1440)
+            self.assertEqual(result["median_detected_lead_s"], 6)
+            manifest.write_text(header+rows+"dup,c,quiet.csv,quiet,5,,\n")
+            with self.assertRaises(ValueError):
+                review_batch(manifest, 5)
 
     def test_wrong_bird_and_hold_do_not_count(self):
         result = score(self.rows("2", "-", "", "1"), entry=3, track=1)

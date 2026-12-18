@@ -50,6 +50,76 @@ def score(rows, entry=None, track=None):
                 other_track_warned=other, available_history_seconds=min(entry, TTC_CRITICAL_S))
 
 
+
+def review_batch(manifest, required_lead):
+    """Aggregate reviewed, non-overlapping offline clips, never unreviewed detections."""
+    import hashlib
+
+    if not math.isfinite(required_lead) or not 0 < required_lead <= TTC_CRITICAL_S:
+        raise ValueError("Required lead must be within the forecast horizon")
+    seen, hashes = set(), set()
+    groups = {}
+    with manifest.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            clip, group = row["clip"].strip(), row["site_day"].strip()
+            if not clip or not group or clip in seen:
+                raise ValueError("Expected unique clip IDs and site/day groups")
+            seen.add(clip)
+            path = manifest.parent / row["log"]
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).digest()
+            if digest in hashes:
+                raise ValueError("Duplicate telemetry")
+            hashes.add(digest)
+            entries = list(csv.DictReader(data.decode("utf-8").splitlines()))
+            end = float(row["end_s"])
+            if not entries or not math.isfinite(end) or abs(float(entries[-1]["time_s"])-end) > .001:
+                raise ValueError("Telemetry must cover the reviewed interval")
+            totals = groups.setdefault(group, dict(quiet_seconds=0., false_starts=0,
+                                                   encounters=0, misses=0, late=0, leads=[]))
+            if row["kind"] == "quiet":
+                if row["entry_s"] or row["track_id"]:
+                    raise ValueError("Quiet clips cannot have encounter labels")
+                result = score(entries)
+                totals["quiet_seconds"] += result["quiet_seconds"]
+                totals["false_starts"] += result["false_starts"]
+            elif row["kind"] == "entry":
+                entry = float(row["entry_s"])
+                if entry < TTC_CRITICAL_S:
+                    raise ValueError("Need a full forecast window before entry")
+                track = int(row["track_id"]) if row["track_id"] else None
+                result = score(entries, entry, track)
+                totals["encounters"] += 1
+                if result["missed"]:
+                    totals["misses"] += 1
+                else:
+                    lead = result["lead_seconds"]
+                    totals["leads"].append(lead)
+                    totals["late"] += int(lead < required_lead)
+            else:
+                raise ValueError("Expected quiet or entry")
+    if not groups:
+        raise ValueError("Empty review manifest")
+
+    def summarize(values):
+        from statistics import median
+        quiet = sum(v["quiet_seconds"] for v in values)
+        starts = sum(v["false_starts"] for v in values)
+        entries = sum(v["encounters"] for v in values)
+        misses = sum(v["misses"] for v in values)
+        late = sum(v["late"] for v in values)
+        leads = [lead for v in values for lead in v["leads"]]
+        return dict(quiet_hours=quiet/3600, false_starts=starts,
+                    false_starts_per_hour=3600*starts/quiet if quiet else None,
+                    encounters=entries, misses=misses, late=late,
+                    on_time=entries-misses-late,
+                    on_time_fraction=(entries-misses-late)/entries if entries else None,
+                    median_detected_lead_s=median(leads) if leads else None)
+    return dict(required_lead_s=required_lead, clips=len(seen),
+                pooled=summarize(list(groups.values())),
+                site_days={group: summarize([v]) for group, v in groups.items()})
+
+
 def synthetic():
     """Replay one noisy bird at 10 Hz. Only the offline warning switch changes."""
     import io
@@ -351,6 +421,7 @@ def replay_confirmation(folder, weights):
     totals = {key: np.zeros(3, dtype=int) for key in keys}
     first_delays = {key: [] for key in keys}
     matched_clips = dict.fromkeys(keys, 0)
+    clip_results = []
     frames = decoded = 0
     times = []
     clips = {}
@@ -374,6 +445,7 @@ def replay_confirmation(folder, weights):
             fps = cap.get(cv2.CAP_PROP_FPS)
             gate, history = MotionGate(), Confirmation()
             first = {}
+            per_clip = {key: np.zeros(3, dtype=int) for key in keys}
             try:
                 if not math.isfinite(fps) or fps <= 0:
                     raise ValueError("Expected a positive video FPS")
@@ -405,6 +477,7 @@ def replay_confirmation(folder, weights):
                     for key, birds in outputs.items():
                         result = match_boxes(birds, labels[index])
                         totals[key] += result
+                        per_clip[key] += result
                         if result[0] and key not in first:
                             first[key] = index/fps
             finally:
@@ -412,9 +485,13 @@ def replay_confirmation(folder, weights):
             for key, t in first.items():
                 matched_clips[key] += 1
                 first_delays[key].append(t-first["low"])
+            clip_results.append({key: counts.tolist() for key, counts in per_clip.items()})
     finally:
         config.CONFIDENCE_THRESHOLD, config.DETECTOR_CONFIDENCE = old
+    comparison = paired_clip_gain(clip_results, "motion10", "high")
     return dict(clips=len(clips), frames=frames, decoded_frames=decoded,
+                positive_clips=sum(row["high"][0]+row["high"][2] > 0 for row in clip_results),
+                motion10_vs_high=comparison,
                 median_stream_ms=float(np.median(times)),
                 p95_stream_ms=float(np.percentile(times, 95)),
                 high_threshold=high, low_threshold=.10,
@@ -423,6 +500,125 @@ def replay_confirmation(folder, weights):
                                    matched_clips=matched_clips[key],
                                    mean_first_match_delay_s=float(np.mean(first_delays[key])) if first_delays[key] else None)
                          for key, (tp, fp, fn) in totals.items()})
+
+
+
+def paired_clip_gain(rows, method, baseline):
+    """Bootstrap whole clips, never individual adjacent frames."""
+    import numpy as np
+
+    counts = np.array([row[method] for row in rows])
+    base = np.array([row[baseline] for row in rows])
+    labels = counts[:, 0]+counts[:, 2]
+    delta = counts[:, 0]-base[:, 0]
+    fp_delta = counts[:, 1]-base[:, 1]
+    if not labels.sum():
+        return None
+    draws = np.random.default_rng(415).integers(len(rows), size=(2000, len(rows)))
+    denom = labels[draws].sum(axis=1)
+    valid = denom > 0
+    gains = 100*delta[draws].sum(axis=1)[valid]/denom[valid]
+    return dict(recall_gain_pp=float(100*delta.sum()/labels.sum()),
+                recall_gain_95pct_pp=np.percentile(gains, [2.5, 97.5]).tolist(),
+                extra_unmatched=int(fp_delta.sum()),
+                improved_clips=int(sum(delta > 0)), worsened_clips=int(sum(delta < 0)),
+                tied_clips=int(sum(delta == 0)))
+
+
+def single_bird_runs(labels):
+    """Only uninterrupted singleton labels; do not infer identities across gaps."""
+    run = []
+    for index, boxes in sorted(labels.items()):
+        if run and (index != run[-1][0]+1 or len(boxes) != 1):
+            yield run
+            run = []
+        if len(boxes) == 1:
+            x, y, u, v = boxes[0]
+            run.append((index, ((x+u)/2, (y+v)/2)))
+    if run:
+        yield run
+
+
+def forecast_errors(run, fps, horizons=(5, 10, 25)):
+    """Conditional on annotated centers, estimate future image-plane errors."""
+    import numpy as np
+    from backend import FlightPath
+
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected a positive video FPS")
+    path, uncertain = FlightPath(), FlightPath()
+    points = np.array([point for _, point in run])
+    if not len(points):
+        return
+    for i, (x, y) in enumerate(points):
+        state = path.update(x, y, 1/fps)
+        wide = uncertain.update(x, y, 1/fps)
+        if i == 0:
+            # Initial velocity is unknown; compare a 100 px/s prior to 1 px/s.
+            covariance = uncertain.kf.errorCovPost.copy()
+            covariance[2, 2] = covariance[3, 3] = 100**2
+            uncertain.kf.errorCovPost = covariance
+        if i < 4:
+            continue
+        recent = points[i-4:i+1]
+        # Least squares slope for five equally spaced observations.
+        offsets = np.arange(-4, 1, dtype=float)
+        velocity = (offsets+2) @ recent / 10
+        fit = recent.mean(axis=0)+2*velocity
+        for n in horizons:
+            if i+n >= len(points):
+                continue
+            future = points[i+n]
+            predictions = (points[i], fit+n*velocity,
+                           np.array([state["x"], state["y"]])+n/fps*np.array([state["vx"], state["vy"]]),
+                           np.array([wide["x"], wide["y"]])+n/fps*np.array([wide["vx"], wide["vy"]]))
+            yield n, [float(np.linalg.norm(p-future)) for p in predictions]
+
+
+def replay_trajectory(folder):
+    """Measure forecast error before adding detector and identity errors."""
+    import cv2
+    import numpy as np
+
+    clips = {}
+    for clip, index, _, boxes in annotations(folder):
+        clips.setdefault(clip, {})[index] = boxes
+    if not clips:
+        raise ValueError("No labeled frames")
+    totals = {n: [] for n in (5, 10, 25)}
+    clip_means = {n: [] for n in totals}
+    for name, labels in sorted(clips.items()):
+        path = folder / (name + ".mp4")
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        cap = cv2.VideoCapture(str(path.resolve()))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        cap.release()
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("Expected a positive video FPS")
+        if abs(fps-25) > .01:
+            raise ValueError("Forecast comparison expects 25 FPS clips")
+        errors = {n: [] for n in totals}
+        for run in single_bird_runs(labels):
+            for n, e in forecast_errors(run, fps):
+                errors[n].append(e)
+        for n, values in errors.items():
+            if values:
+                totals[n].extend(values)
+                clip_means[n].append(np.mean(values, axis=0))
+    result = {}
+    for n, values in totals.items():
+        if not values:
+            continue
+        a = np.asarray(values)
+        means = np.asarray(clip_means[n])
+        result[n] = dict(horizon_s=n/25, origins=len(a), clips=len(means),
+                         methods={key: dict(mean_error_px=float(a[:, i].mean()),
+                                            mean_per_clip_px=float(means[:, i].mean()),
+                                            median_px=float(np.median(a[:, i])),
+                                            p95_px=float(np.percentile(a[:, i], 95)))
+                                  for i, key in enumerate(("stationary", "linear5", "kalman", "wide_prior"))})
+    return dict(clips=len(clips), horizons=result)
 
 
 def annotations(folder, stride=1):
@@ -499,6 +695,7 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path, nargs="?")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
+    mode.add_argument("--review", type=Path, help="CSV manifest of reviewed telemetry clips")
     mode.add_argument("--synthetic", action="store_true", help="compare warning delays on simulated flights")
     mode.add_argument("--quiet", action="store_true", help="reviewed clip with no projected entry")
     mode.add_argument("--entry", type=float, help="first projected crossing, in seconds")
@@ -507,8 +704,19 @@ if __name__ == "__main__":
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
     parser.add_argument("--sweep", action="store_true", help="compare compact crop sizes with one-class weights")
     parser.add_argument("--confidence", type=float, help="offline replay threshold for both full frame and crops")
+    parser.add_argument("--trajectory", action="store_true", help="compare forecasts from single-bird labels at 25 FPS")
     parser.add_argument("--temporal", action="store_true", help="compare consecutive confirmation on all frames")
+    parser.add_argument("--required-lead", type=float, help="preregistered lead target for --review")
     args = parser.parse_args()
+    if args.review:
+        if args.required_lead is None or args.log or args.track is not None or args.weights or args.stride is not None or args.sweep or args.confidence is not None or args.temporal or args.trajectory:
+            parser.error("--review needs only --required-lead")
+        print(json.dumps(review_batch(args.review, args.required_lead), indent=2))
+        raise SystemExit
+    if args.required_lead is not None:
+        parser.error("--required-lead needs --review")
+    if args.trajectory and (not args.crops or args.weights or args.temporal or args.sweep or args.confidence is not None or args.stride is not None):
+        parser.error("--trajectory needs --crops only")
     if args.temporal and (not args.crops or not args.weights or args.sweep or args.confidence is not None or args.stride is not None):
         parser.error("--temporal needs --crops and --weights only (fixed thresholds, all frames)")
     if args.confidence is not None:
@@ -523,7 +731,9 @@ if __name__ == "__main__":
     if args.crops:
         if args.log or args.track is not None:
             parser.error("Crop comparison takes no telemetry or track")
-        if args.temporal:
+        if args.trajectory:
+            result = replay_trajectory(args.crops)
+        elif args.temporal:
             result = replay_confirmation(args.crops, args.weights)
         elif args.weights:
             result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride, args.sweep)
