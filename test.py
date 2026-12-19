@@ -6,7 +6,8 @@ import numpy as np
 
 from research import (Confirmation, annotations, compare_crops, covered, crop_predictions,
                       grid_windows, match_boxes, score, single_window,
-                      paired_clip_gain, single_bird_runs, forecast_errors, review_batch)
+                      paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
+                      extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
 
 
@@ -57,6 +58,47 @@ class SingleWindowTests(unittest.TestCase):
 
 
 class ForecastTests(unittest.TestCase):
+    def test_gap_aware_fit_uses_actual_frame_times(self):
+        labels = {i: [(2*i, 0, 2*i+10, 10)] for i in range(14)}
+        seen = {i: (2*i+5, 5) for i in (0, 2, 4, 6, 8)}
+        error = list(observed_forecasts(labels, seen, 25))
+        self.assertEqual(len(error), 1)
+        static, linear, decay = error[0]
+        self.assertAlmostEqual(static, 10)
+        self.assertAlmostEqual(linear, 0)
+        self.assertGreater(decay, 0)
+        self.assertLess(decay, static)
+
+    def test_observation_support_does_not_fill_missing_detections(self):
+        labels = {i: [(0, 0, 10, 10)] for i in range(14)}
+        seen = {i: (5, 5) for i in (0, 2, 4, 6, 8)}
+        self.assertEqual(observation_windows(labels, seen), (1, 1, 0, 1))
+        seen.pop(8)
+        self.assertEqual(observation_windows(labels, seen), (1, 0, 0, 0))
+        labels[5] = []
+        self.assertEqual(observation_windows(labels, seen), (0, 0, 0, 0))
+        bird = dict(bbox=(0, 0, 10, 10), conf=.9)
+        self.assertEqual(matched_singleton([bird], labels[0]), (5, 5))
+        self.assertIsNone(matched_singleton([bird], labels[0]*2))
+
+    def test_decay_limits_forecast_after_a_gap(self):
+        points = [(3*i, 4*i) for i in range(5)]
+        stationary, linear, decay = extrapolate_recent(points, 9, 25)
+        np.testing.assert_allclose(stationary, [12, 16])
+        np.testing.assert_allclose(linear, [39, 52])
+        self.assertGreater(np.linalg.norm(decay-stationary), 0)
+        self.assertLess(np.linalg.norm(decay-stationary), np.linalg.norm(linear-stationary))
+
+    def test_shift_rejects_textureless_and_recovers_translation(self):
+        from cv2 import warpAffine, BORDER_WRAP
+        blank = np.zeros((360, 640, 3), np.uint8)
+        self.assertIsNone(apparent_shift(blank, blank))
+        rng = np.random.default_rng(23)
+        image = rng.integers(0, 255, blank.shape, dtype=np.uint8)
+        shifted = warpAffine(image, np.float32([[1, 0, 8], [0, 1, 6]]),
+                             (640, 360), borderMode=BORDER_WRAP)
+        self.assertAlmostEqual(apparent_shift(image, shifted), 10, delta=1.5)
+
     def test_only_consecutive_single_labels(self):
         box = [(0, 0, 10, 10)]
         labels = {0: box, 1: box, 3: box, 4: [], 5: box, 6: box*2, 7: box}

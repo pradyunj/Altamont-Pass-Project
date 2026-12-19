@@ -422,6 +422,8 @@ def replay_confirmation(folder, weights):
     first_delays = {key: [] for key in keys}
     matched_clips = dict.fromkeys(keys, 0)
     clip_results = []
+    support = {key: [0, 0, 0, 0] for key in ("high", "low", "motion10")}
+    observed_errors = {key: [] for key in support}
     frames = decoded = 0
     times = []
     clips = {}
@@ -445,6 +447,7 @@ def replay_confirmation(folder, weights):
             fps = cap.get(cv2.CAP_PROP_FPS)
             gate, history = MotionGate(), Confirmation()
             first = {}
+            observed = {key: {} for key in support}
             per_clip = {key: np.zeros(3, dtype=int) for key in keys}
             try:
                 if not math.isfinite(fps) or fps <= 0:
@@ -475,6 +478,10 @@ def replay_confirmation(folder, weights):
                             if b["conf"] >= high or (count >= 2 and gate.frames > gate.warmup
                                                      and gate.moving_share(b["bbox"]) >= share)]
                     for key, birds in outputs.items():
+                        if key in observed:
+                            center = matched_singleton(birds, labels[index])
+                            if center is not None:
+                                observed[key][index] = center
                         result = match_boxes(birds, labels[index])
                         totals[key] += result
                         per_clip[key] += result
@@ -486,12 +493,23 @@ def replay_confirmation(folder, weights):
                 matched_clips[key] += 1
                 first_delays[key].append(t-first["low"])
             clip_results.append({key: counts.tolist() for key, counts in per_clip.items()})
+            for key, centers in observed.items():
+                values = observation_windows(labels, centers)
+                support[key] = [a+b for a, b in zip(support[key], values)]
+                observed_errors[key].extend(observed_forecasts(labels, centers, fps))
     finally:
         config.CONFIDENCE_THRESHOLD, config.DETECTOR_CONFIDENCE = old
     comparison = paired_clip_gain(clip_results, "motion10", "high")
     return dict(clips=len(clips), frames=frames, decoded_frames=decoded,
                 positive_clips=sum(row["high"][0]+row["high"][2] > 0 for row in clip_results),
                 motion10_vs_high=comparison,
+                observed_forecasts={key: dict(origins=len(errors),
+                    mean_error_px=dict(zip(("stationary", "linear", "decay"),
+                                          np.mean(errors, axis=0).tolist())) if errors else None)
+                    for key, errors in observed_errors.items()},
+                forecast_support={key: dict(eligible=v[0], current_match=v[1],
+                                           consecutive5=v[2], five_in_nine=v[3])
+                                  for key, v in support.items()},
                 median_stream_ms=float(np.median(times)),
                 p95_stream_ms=float(np.percentile(times, 95)),
                 high_threshold=high, low_threshold=.10,
@@ -501,6 +519,64 @@ def replay_confirmation(folder, weights):
                                    mean_first_match_delay_s=float(np.mean(first_delays[key])) if first_delays[key] else None)
                          for key, (tp, fp, fn) in totals.items()})
 
+
+
+
+def matched_singleton(birds, boxes):
+    """Oracle match for scoring observation availability, never live association."""
+    from model import compute_iou, bbox_center
+
+    if len(boxes) != 1:
+        return None
+    x, y, u, v = boxes[0]
+    for bird in sorted(birds, key=lambda b: -b["conf"]):
+        if compute_iou(bird["bbox"], (x, y, u-x, v-y)) >= .5:
+            return bbox_center(bird["bbox"])
+    return None
+
+
+def observation_windows(labels, observed):
+    """Count eligible origins and observed-history coverage, without inventing missing boxes."""
+    eligible = current = consecutive = tolerant = 0
+    for run in single_bird_runs(labels):
+        # Require nine possible observed frames and five future labels.
+        for i in range(8, len(run)-5):
+            index = run[i][0]
+            eligible += 1
+            if index not in observed:
+                continue
+            current += 1
+            consecutive += all(j in observed for j in range(index-4, index+1))
+            tolerant += sum(j in observed for j in range(index-8, index+1)) >= 5
+    return eligible, current, consecutive, tolerant
+
+
+
+def observed_forecasts(labels, observed, fps):
+    """Fit the last five oracle-matched centers, retaining their frame times."""
+    import numpy as np
+
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected positive FPS")
+    for run in single_bird_runs(labels):
+        for i in range(8, len(run)-5):
+            index = run[i][0]
+            if index not in observed:
+                continue
+            history = [j for j in range(index-8, index+1) if j in observed][-5:]
+            if len(history) < 5:
+                continue
+            points = np.array([observed[j] for j in history])
+            t = (np.array(history)-index)/fps
+            centered = t-t.mean()
+            velocity = centered @ points / (centered @ centered)
+            fit = points.mean(axis=0)-t.mean()*velocity
+            dt = 5/fps
+            rate = math.log(2)/.25
+            predictions = (points[-1], fit+dt*velocity,
+                           fit-math.expm1(-rate*dt)/rate*velocity)
+            future = np.array(run[i+5][1])
+            yield [float(np.linalg.norm(p-future)) for p in predictions]
 
 
 def paired_clip_gain(rows, method, baseline):
@@ -621,6 +697,105 @@ def replay_trajectory(folder):
     return dict(clips=len(clips), horizons=result)
 
 
+
+def extrapolate_recent(points, steps, fps):
+    """Two causal five-observation forecasts, with and without velocity decay."""
+    import numpy as np
+
+    recent = np.asarray(points, dtype=float)
+    if recent.shape != (5, 2) or not np.isfinite(recent).all() or not math.isfinite(steps) or steps < 0 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected five finite centers and a nonnegative horizon")
+    slope = np.arange(-2, 3) @ recent / 10
+    fit = recent.mean(axis=0)+2*slope
+    # Integrate exponentially decaying velocity with a 0.25 s half-life.
+    rate = math.log(2)/.25
+    effective = -math.expm1(-rate*steps/fps)*fps/rate
+    return recent[-1], fit+steps*slope, fit+effective*slope
+
+
+def apparent_shift(before, after):
+    """Approximate background translation; weak estimates are explicitly unknown."""
+    import cv2
+    import numpy as np
+
+    def gray(frame):
+        return cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (320, 180),
+                          interpolation=cv2.INTER_AREA).astype(np.float32)
+    a, b = gray(before), gray(after)
+    if min(a.std(), b.std()) < 4:
+        return None
+    window = cv2.createHanningWindow((320, 180), cv2.CV_32F)
+    (dx, dy), response = cv2.phaseCorrelate(a, b, window)
+    if not math.isfinite(response) or response < .25 or abs(dx) > 16 or abs(dy) > 9:
+        return None
+    return math.hypot(dx*before.shape[1]/320, dy*before.shape[0]/180)
+
+
+def replay_gaps(folder):
+    """Paired forecast comparison with a simulated four-frame observation gap."""
+    import cv2
+    import numpy as np
+
+    clips = {}
+    for clip, index, _, boxes in annotations(folder):
+        clips.setdefault(clip, {})[index] = boxes
+    if not clips:
+        raise ValueError("No labeled frames")
+    buckets = {}
+    methods = ("stationary", "linear5", "decay")
+    for clip, labels in sorted(clips.items()):
+        path = folder / (clip+".mp4")
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        cap = cv2.VideoCapture(str(path.resolve()))
+        frames = []
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            if not math.isfinite(fps) or abs(fps-25) > .01:
+                raise ValueError("Expected 25 FPS clips")
+            for _ in range(max(labels)+1):
+                ok, image = cap.read()
+                if not ok:
+                    raise ValueError("Video ended before annotated frame")
+                # Store small copies; shift is reported in native pixels.
+                if image.shape[:2] != (720, 1280):
+                    raise ValueError("Expected native 1280x720 frames")
+                frames.append(cv2.resize(image, (640, 360), interpolation=cv2.INTER_AREA))
+        finally:
+            cap.release()
+        for run in single_bird_runs(labels):
+            points = np.array([point for _, point in run])
+            for i in range(8, len(points)):
+                index = run[i][0]
+                shift = apparent_shift(frames[index-4], frames[index])
+                # Frames are stored at half native resolution (1280x720).
+                camera = "unknown" if shift is None else "shift" if 2*shift >= 6 else "low_shift"
+                speed = float(np.median(np.linalg.norm(np.diff(points[i-4:i+1], axis=0), axis=1)))
+                speed_group = "speed_under5" if speed < 5 else "speed_5to20" if speed < 20 else "speed_20plus"
+                for horizon in (5, 10, 25):
+                    if i+horizon >= len(points):
+                        continue
+                    future = points[i+horizon]
+                    for gap in (0, 4):
+                        last = i-gap
+                        preds = extrapolate_recent(points[last-4:last+1], horizon+gap, fps)
+                        errors = [float(np.linalg.norm(p-future)) for p in preds]
+                        for group in ("all", camera, speed_group):
+                            bucket = buckets.setdefault((gap, horizon, group), {})
+                            bucket.setdefault(clip, []).append(errors)
+    result = {}
+    for (gap, horizon, group), by_clip in sorted(buckets.items()):
+        values = np.array([e for errors in by_clip.values() for e in errors])
+        means = np.array([np.mean(errors, axis=0) for errors in by_clip.values()])
+        row = dict(origins=len(values), clips=len(means),
+                   methods={name: dict(mean_px=float(values[:, j].mean()),
+                                      clip_mean_px=float(means[:, j].mean()),
+                                      p95_px=float(np.percentile(values[:, j], 95)))
+                            for j, name in enumerate(methods)})
+        result.setdefault(f"gap{gap}", {}).setdefault(str(horizon/25), {})[group] = row
+    return dict(clips=len(clips), results=result)
+
+
 def annotations(folder, stride=1):
     """Sample every Nth labeled frame per clip, starting with the first."""
     indices = {}
@@ -704,17 +879,20 @@ if __name__ == "__main__":
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
     parser.add_argument("--sweep", action="store_true", help="compare compact crop sizes with one-class weights")
     parser.add_argument("--confidence", type=float, help="offline replay threshold for both full frame and crops")
+    parser.add_argument("--gaps", action="store_true", help="forecast with four simulated missed observations")
     parser.add_argument("--trajectory", action="store_true", help="compare forecasts from single-bird labels at 25 FPS")
     parser.add_argument("--temporal", action="store_true", help="compare consecutive confirmation on all frames")
     parser.add_argument("--required-lead", type=float, help="preregistered lead target for --review")
     args = parser.parse_args()
     if args.review:
-        if args.required_lead is None or args.log or args.track is not None or args.weights or args.stride is not None or args.sweep or args.confidence is not None or args.temporal or args.trajectory:
+        if args.required_lead is None or args.log or args.track is not None or args.weights or args.stride is not None or args.sweep or args.confidence is not None or args.temporal or args.trajectory or args.gaps:
             parser.error("--review needs only --required-lead")
         print(json.dumps(review_batch(args.review, args.required_lead), indent=2))
         raise SystemExit
     if args.required_lead is not None:
         parser.error("--required-lead needs --review")
+    if args.gaps and (not args.crops or args.weights or args.trajectory or args.temporal or args.sweep or args.confidence is not None or args.stride is not None):
+        parser.error("--gaps needs --crops only")
     if args.trajectory and (not args.crops or args.weights or args.temporal or args.sweep or args.confidence is not None or args.stride is not None):
         parser.error("--trajectory needs --crops only")
     if args.temporal and (not args.crops or not args.weights or args.sweep or args.confidence is not None or args.stride is not None):
@@ -731,7 +909,9 @@ if __name__ == "__main__":
     if args.crops:
         if args.log or args.track is not None:
             parser.error("Crop comparison takes no telemetry or track")
-        if args.trajectory:
+        if args.gaps:
+            result = replay_gaps(args.crops)
+        elif args.trajectory:
             result = replay_trajectory(args.crops)
         elif args.temporal:
             result = replay_confirmation(args.crops, args.weights)
