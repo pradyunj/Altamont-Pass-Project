@@ -401,7 +401,156 @@ class Confirmation:
         return counts
 
 
-def replay_confirmation(folder, weights):
+
+class ReplayAssociation:
+    """Detector-only IDs using the app's assignment cost or a size-aware variant.
+
+    Offline comparison only: no optical tracking, motion gate or species voting.
+    """
+
+    def __init__(self, adaptive=False):
+        self.adaptive = adaptive
+        self.tracks = {}
+        self.next_id = 1
+
+    def update(self, birds, index, fps):
+        from model import Track, bbox_center
+        from scipy.optimize import linear_sum_assignment
+        import config
+        import numpy as np
+
+        now = index/fps
+        self.tracks = {i: t for i, t in self.tracks.items()
+                       if now-t.history[-1][0] <= config.LOST_TARGET_S+1e-9}
+        previous = list(self.tracks.values())
+
+        def cost(track, bird):
+            if not self.adaptive:
+                return track.cost(bird, now)
+            last_t, last = track.history[-1]
+            elapsed = now-last_t
+            predicted = np.array(last)
+            if len(track.history) > 1:
+                first_t, first = track.history[max(0, len(track.history)-3)]
+                predicted += (np.array(last)-first)*elapsed/(last_t-first_t)
+            size = max(1, *bird["bbox"][2:])
+            old_size = max(1, *track.target["bbox"][2:])
+            if max(size, old_size) > 3*min(size, old_size):
+                return 1e9
+            radius = max(10, min(40, max(size, old_size)))+180*elapsed
+            distance = math.dist(predicted, bbox_center(bird["bbox"]))
+            return distance/radius if distance <= radius else 1e9
+
+        matches = {}
+        if previous and birds:
+            costs = [[cost(track, bird) for bird in birds] for track in previous]
+            rows, cols = linear_sum_assignment(costs)
+            matches = {j: previous[i] for i, j in zip(rows, cols) if costs[i][j] < 1e9}
+        visible = []
+        for j, bird in enumerate(birds):
+            track = matches.get(j)
+            if track is None:
+                track = Track(self.next_id)
+                self.tracks[self.next_id] = track
+                self.next_id += 1
+            center = bbox_center(bird["bbox"])
+            track.history.append((now, center))
+            track.target = bird
+            output = dict(bird, track_id=track.number)
+            if len(track.history) == 5 and now-track.history[0][0] <= 8/fps+1e-9:
+                times = np.array([t for t, _ in track.history])-now
+                points = np.array([point for _, point in track.history])
+                centered = times-times.mean()
+                velocity = centered @ points/(centered @ centered)
+                fit = points.mean(axis=0)-times.mean()*velocity
+                output["forecast"] = fit+5/fps*velocity
+            visible.append(output)
+        return visible
+
+
+def score_association(labels, outputs):
+    """Singleton-run continuity and forecast coverage; labels never drive assignment."""
+    from model import compute_iou
+    import numpy as np
+
+    switches = transitions = reappearances = eligible = supported = matched = false_forecasts = 0
+    errors = []
+    for index, boxes in labels.items():
+        # Count unmatched forecast boxes on every labeled frame, including empty ones.
+        forecasts = [b for b in outputs.get(index, []) if "forecast" in b]
+        false_forecasts += match_boxes(forecasts, boxes)[1]
+    for run in single_bird_runs(labels):
+        last_id = last_index = None
+        for i, (index, _) in enumerate(run):
+            valid_origin = 8 <= i < len(run)-5
+            eligible += int(valid_origin)
+            x, y, u, v = labels[index][0]
+            candidates = [b for b in outputs.get(index, [])
+                          if compute_iou(b["bbox"], (x, y, u-x, v-y)) >= .5]
+            if not candidates:
+                continue
+            bird = max(candidates, key=lambda b: b["conf"])
+            matched += 1
+            identity = bird["track_id"]
+            if last_id is not None:
+                transitions += 1
+                switches += int(identity != last_id)
+                reappearances += int(index > last_index+1)
+            last_id, last_index = identity, index
+            if valid_origin and "forecast" in bird:
+                supported += 1
+                errors.append(float(np.linalg.norm(bird["forecast"]-np.array(run[i+5][1]))))
+    return dict(matched=matched, transitions=transitions, singleton_id_changes=switches,
+                post_gap_matches=reappearances, eligible=eligible, supported=supported,
+                unmatched_forecast_boxes=false_forecasts, errors=errors)
+
+
+
+def synthetic_association():
+    """Stress ID continuity with two crossing synthetic paths and known identities."""
+    import numpy as np
+
+    rng = np.random.default_rng(1220)
+    summary = {}
+    for scenario in ("cross", "gap", "clutter"):
+        totals = {key: dict(transitions=0, changes=0, forecast_origins=0,
+                            clutter_forecasts=0) for key in ("base", "adaptive")}
+        for _ in range(40):
+            trackers = {name: ReplayAssociation(name == "adaptive") for name in totals}
+            last = {name: {} for name in totals}
+            gap_start = int(rng.integers(21, 28))
+            speed = float(rng.uniform(4, 19))
+            size = int(rng.integers(12, 40))
+            offset = float(rng.uniform(0, 8))
+            for i in range(51):
+                records = []
+                for identity, x, y in ((1, 640+speed*(i-25), 360-offset),
+                                       (2, 640-speed*(i-25), 360+offset)):
+                    if scenario != "cross" and identity == 1 and gap_start <= i < gap_start+4:
+                        continue
+                    jx, jy = rng.normal(0, 2, 2)
+                    records.append((identity, dict(bbox=(x-size/2+jx, y-size/2+jy, size, size), conf=.8)))
+                if scenario == "clutter" and 16 <= i <= 35:
+                    records.append((0, dict(bbox=(630, 350, size, size), conf=.2)))
+                rng.shuffle(records)
+                for key, tracker in trackers.items():
+                    output = tracker.update([bird for _, bird in records], i, 25)
+                    row = totals[key]
+                    for (identity, _), bird in zip(records, output):
+                        forecast = "forecast" in bird
+                        if identity == 0:
+                            row["clutter_forecasts"] += int(forecast)
+                            continue
+                        if identity in last[key]:
+                            row["transitions"] += 1
+                            row["changes"] += int(last[key][identity] != bird["track_id"])
+                        last[key][identity] = bird["track_id"]
+                        row["forecast_origins"] += int(forecast)
+        summary[scenario] = totals
+    return dict(scenarios=summary, clips_per_scenario=40, frames_per_clip=51)
+
+
+def replay_confirmation(folder, weights, tracking=False):
     """Score thresholds and persistence on the same low-confidence frame stream."""
     import hashlib
     import time
@@ -424,6 +573,7 @@ def replay_confirmation(folder, weights):
     clip_results = []
     support = {key: [0, 0, 0, 0] for key in ("high", "low", "motion10")}
     observed_errors = {key: [] for key in support}
+    tracking_rows = {key: [] for key in ("high_base", "high_adaptive", "low_base", "low_adaptive")}
     frames = decoded = 0
     times = []
     clips = {}
@@ -448,6 +598,8 @@ def replay_confirmation(folder, weights):
             gate, history = MotionGate(), Confirmation()
             first = {}
             observed = {key: {} for key in support}
+            trackers = {key: ReplayAssociation(key.endswith("adaptive")) for key in tracking_rows} if tracking else {}
+            track_outputs = {key: {} for key in trackers}
             per_clip = {key: np.zeros(3, dtype=int) for key in keys}
             try:
                 if not math.isfinite(fps) or fps <= 0:
@@ -464,6 +616,9 @@ def replay_confirmation(folder, weights):
                     counts = history.update(candidates)
                     times.append(1000*(time.perf_counter()-start))
                     decoded += 1
+                    for key, tracker in trackers.items():
+                        detections = candidates if key.startswith("low") else [b for b in candidates if b["conf"] >= high]
+                        track_outputs[key][index] = tracker.update(detections, index, fps)
                     if index not in labels:
                         continue
                     frames += 1
@@ -497,10 +652,21 @@ def replay_confirmation(folder, weights):
                 values = observation_windows(labels, centers)
                 support[key] = [a+b for a, b in zip(support[key], values)]
                 observed_errors[key].extend(observed_forecasts(labels, centers, fps))
+            for key, outputs in track_outputs.items():
+                tracking_rows[key].append(score_association(labels, outputs))
     finally:
         config.CONFIDENCE_THRESHOLD, config.DETECTOR_CONFIDENCE = old
     comparison = paired_clip_gain(clip_results, "motion10", "high")
+    tracking_summary = {}
+    if tracking:
+        for key, rows in tracking_rows.items():
+            values = {name: sum(r[name] for r in rows) for name in rows[0] if name != "errors"}
+            errors = [e for row in rows for e in row["errors"]]
+            values["mean_error_px"] = float(np.mean(errors)) if errors else None
+            values["supported_clips"] = sum(r["supported"] > 0 for r in rows)
+            tracking_summary[key] = values
     return dict(clips=len(clips), frames=frames, decoded_frames=decoded,
+                tracking=tracking_summary,
                 positive_clips=sum(row["high"][0]+row["high"][2] > 0 for row in clip_results),
                 motion10_vs_high=comparison,
                 observed_forecasts={key: dict(origins=len(errors),
@@ -871,6 +1037,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
     mode.add_argument("--review", type=Path, help="CSV manifest of reviewed telemetry clips")
+    mode.add_argument("--association-synthetic", action="store_true", help="stress two known synthetic identities")
     mode.add_argument("--synthetic", action="store_true", help="compare warning delays on simulated flights")
     mode.add_argument("--quiet", action="store_true", help="reviewed clip with no projected entry")
     mode.add_argument("--entry", type=float, help="first projected crossing, in seconds")
@@ -883,7 +1050,10 @@ if __name__ == "__main__":
     parser.add_argument("--trajectory", action="store_true", help="compare forecasts from single-bird labels at 25 FPS")
     parser.add_argument("--temporal", action="store_true", help="compare consecutive confirmation on all frames")
     parser.add_argument("--required-lead", type=float, help="preregistered lead target for --review")
+    parser.add_argument("--tracking", action="store_true", help="add detector-only track association comparison to --temporal")
     args = parser.parse_args()
+    if args.tracking and not args.temporal:
+        parser.error("--tracking needs --temporal")
     if args.review:
         if args.required_lead is None or args.log or args.track is not None or args.weights or args.stride is not None or args.sweep or args.confidence is not None or args.temporal or args.trajectory or args.gaps:
             parser.error("--review needs only --required-lead")
@@ -914,7 +1084,7 @@ if __name__ == "__main__":
         elif args.trajectory:
             result = replay_trajectory(args.crops)
         elif args.temporal:
-            result = replay_confirmation(args.crops, args.weights)
+            result = replay_confirmation(args.crops, args.weights, args.tracking)
         elif args.weights:
             result = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride, args.sweep)
             if args.confidence is not None:
@@ -922,6 +1092,11 @@ if __name__ == "__main__":
         else:
             result = compare_crops(args.crops)
         print(json.dumps(result, indent=2))
+        raise SystemExit
+    if args.association_synthetic:
+        if args.log or args.track is not None:
+            parser.error("Synthetic checks take no file or track")
+        print(json.dumps(synthetic_association(), indent=2))
         raise SystemExit
     if args.synthetic:
         if args.log or args.track is not None:

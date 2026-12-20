@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from research import (Confirmation, annotations, compare_crops, covered, crop_predictions,
+from research import (ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
                       grid_windows, match_boxes, score, single_window,
                       paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
@@ -55,6 +55,39 @@ class SingleWindowTests(unittest.TestCase):
         mask[-15:, -15:] = 255
         mask[:5, :5] = 255
         self.assertEqual(single_window(mask), [(960, 400, 1280, 720)])
+
+
+class AssociationTests(unittest.TestCase):
+    @staticmethod
+    def bird(x, size=12):
+        return dict(bbox=(x, 10, size, size), conf=.8)
+
+    def test_gap_and_expiration(self):
+        for adaptive in (False, True):
+            tracker = ReplayAssociation(adaptive)
+            identity = tracker.update([self.bird(20)], 0, 25)[0]["track_id"]
+            tracker.update([], 1, 25)
+            self.assertEqual(tracker.update([self.bird(24)], 2, 25)[0]["track_id"], identity)
+            self.assertNotEqual(tracker.update([self.bird(24)], 16, 25)[0]["track_id"], identity)
+
+    def test_assignment_cannot_reuse_id(self):
+        tracker = ReplayAssociation(True)
+        tracker.update([self.bird(20)], 0, 25)
+        out = tracker.update([self.bird(23), self.bird(24)], 1, 25)
+        self.assertEqual(len({b["track_id"] for b in out}), 2)
+
+    def test_forecast_with_actual_association_and_changed_id(self):
+        tracker = ReplayAssociation()
+        labels = {i: [(2*i, 10, 2*i+12, 22)] for i in range(14)}
+        out = {}
+        for i in range(14):
+            out[i] = tracker.update([self.bird(2*i)] if i not in (1, 3, 5, 7) else [], i, 25)
+        result = score_association(labels, out)
+        self.assertEqual((result["eligible"], result["supported"]), (1, 1))
+        self.assertAlmostEqual(result["errors"][0], 0)
+        self.assertEqual(result["singleton_id_changes"], 0)
+        out[8][0]["track_id"] = 100
+        self.assertEqual(score_association(labels, out)["singleton_id_changes"], 2)
 
 
 class ForecastTests(unittest.TestCase):
