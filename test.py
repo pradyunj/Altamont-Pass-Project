@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
-                      grid_windows, match_boxes, score, single_window,
+                      grid_windows, match_boxes, unmatched_labels, score, single_window,
                       paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
@@ -33,6 +33,17 @@ class SingleWindowTests(unittest.TestCase):
         self.assertEqual(sizes, {"under16": {"labels": 1, "misses": 1},
                                  "16to31": {"labels": 1, "misses": 0},
                                  "32plus": {"labels": 1, "misses": 1}})
+
+    def test_enclosed_hits_can_hide_misses_and_replaced_matches(self):
+        boxes = [(x, 0, x+10, 10) for x in (0, 20, 40, 60)]
+        birds = [dict(bbox=(x, 0, 10, 10), conf=.8) for x in (0, 20, 40)]
+        baseline = unmatched_labels([birds[0], birds[2]], boxes)
+        rows = {}
+        match_boxes(birds[:2], boxes, [(0, 0, 45, 20)], baseline=baseline, breakdown=rows)
+        self.assertEqual(rows["under16"]["enclosed"],
+                         dict(labels=2, full_hits=1, merged_hits=2, gained=1, lost=0))
+        self.assertEqual(rows["under16"]["outside"],
+                         dict(labels=2, full_hits=1, merged_hits=0, gained=0, lost=1))
 
     def test_compact_motion_beats_a_longer_edge(self):
         mask = np.zeros((720, 1280), np.uint8)

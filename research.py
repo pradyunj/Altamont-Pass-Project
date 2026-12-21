@@ -207,7 +207,7 @@ def crop_predictions(image, full, windows, detect):
     return kept
 
 
-def match_boxes(birds, boxes, windows=None, sizes=None):
+def unmatched_labels(birds, boxes):
     """One-to-one matches in confidence order at IoU >= 0.5."""
     from model import compute_iou
 
@@ -219,19 +219,34 @@ def match_boxes(birds, boxes, windows=None, sizes=None):
         best = max(overlap, key=overlap.get)
         if overlap[best] >= .5:
             del remaining[best]
+    return set(remaining)
+
+
+def match_boxes(birds, boxes, windows=None, sizes=None, *, baseline=None, breakdown=None):
+    remaining = unmatched_labels(birds, boxes)
     hits = len(boxes) - len(remaining)
     counts = hits, len(birds) - hits, len(remaining)
     if windows is None:
         return counts
     # Stratify after matching so a partial bird cannot steal a second match.
-    if sizes is not None:
+    if sizes is not None or breakdown is not None:
         for i, (x, y, u, v) in enumerate(boxes):
-            if covered([boxes[i]], windows):
-                side = max(u-x, v-y)
-                group = "under16" if side < 16 else "16to31" if side < 32 else "32plus"
+            inside = covered([boxes[i]], windows)
+            side = max(u-x, v-y)
+            group = "under16" if side < 16 else "16to31" if side < 32 else "32plus"
+            if sizes is not None and inside:
                 bucket = sizes.setdefault(group, {"labels": 0, "misses": 0})
                 bucket["labels"] += 1
                 bucket["misses"] += int(i in remaining)
+            if breakdown is not None:
+                region = "enclosed" if inside else "outside"
+                row = breakdown.setdefault(group, {}).setdefault(
+                    region, dict(labels=0, full_hits=0, merged_hits=0, gained=0, lost=0))
+                row["labels"] += 1
+                row["full_hits"] += int(i not in baseline)
+                row["merged_hits"] += int(i not in remaining)
+                row["gained"] += int(i in baseline and i not in remaining)
+                row["lost"] += int(i not in baseline and i in remaining)
     inside = covered(boxes, windows)
     missed_inside = covered((boxes[i] for i in remaining), windows)
     return (*counts, inside, missed_inside)
@@ -299,6 +314,7 @@ def replay_detector(folder, weights, stride, sweep=False):
     keys = ("full", *sizes) if sweep else ("full", "motion", "grid", "largest", "compact", "selective")
     totals = {key: np.zeros(5, dtype=int) for key in keys}
     by_size = {key: {} for key in keys}
+    breakdown = {key: {} for key in keys}
     times = {key: [] for key in totals}
     calls = {key: 0 for key in totals}
     frames = 0
@@ -333,7 +349,10 @@ def replay_detector(folder, weights, stride, sweep=False):
                 full = detect(image)
                 full_ms = 1000 * (time.perf_counter() - start)
                 times["full"].append(full_ms)
-                totals["full"][:3] += match_boxes(crop_predictions(image, full, [], detect), boxes)
+                filtered = crop_predictions(image, full, [], detect)
+                baseline = unmatched_labels(filtered, boxes)
+                hits = len(boxes) - len(baseline)
+                totals["full"][:3] += (hits, len(filtered)-hits, len(baseline))
                 if sweep:
                     # Rotate execution order to spread the cost of switching sizes.
                     i = frames % len(sizes)
@@ -352,19 +371,21 @@ def replay_detector(folder, weights, stride, sweep=False):
                     start = time.perf_counter()
                     birds = crop_predictions(image, full, crops, crop_detect)
                     times[key].append(full_ms + 1000 * (time.perf_counter() - start))
-                    totals[key] += match_boxes(birds, boxes, crops, by_size[key])
+                    totals[key] += match_boxes(birds, boxes, crops, by_size[key],
+                                               baseline=baseline, breakdown=breakdown[key])
                 frames += 1
         finally:
             cap.release()
 
-    result = dict(clips=len(clips), frames=frames, extra_calls_per_method=calls[320 if sweep else "motion"],
+    result = dict(clips=len(clips), frames=frames, stride=stride, extra_calls_per_method=calls[320 if sweep else "motion"],
                   sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
     for key, (tp, fp, fn, inside, missed) in totals.items():
         result[key] = dict(tp=int(tp), fp=int(fp), fn=int(fn), extra_calls=calls[key],
                            median_ms=float(np.median(times[key])),
                            p95_ms=float(np.percentile(times[key], 95)))
         if key != "full":
-            result[key].update(enclosed_by_size=by_size[key], enclosed=int(inside), missed_enclosed=int(missed),
+            result[key].update(full_vs_merged=breakdown[key],
+                               enclosed_by_size=by_size[key], enclosed=int(inside), missed_enclosed=int(missed),
                                missed_not_enclosed=int(fn - missed))
     return result
 
