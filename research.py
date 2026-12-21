@@ -326,12 +326,14 @@ def replay_detector(folder, weights, stride, sweep=False):
     if not clips:
         raise ValueError("No sampled frames")
 
+    clip_results = []
     for offset, (clip, samples) in enumerate(sorted(clips.items())):
         path = folder / (clip + ".mp4")
         if not path.is_file():
             raise FileNotFoundError(path)
         cap = cv2.VideoCapture(str(path.resolve()))
         pos = -1
+        per_clip = {key: np.zeros(3, dtype=int) for key in keys}
         try:
             for index, mask, boxes in sorted(samples, key=lambda item: item[0]):
                 while pos < index:
@@ -352,7 +354,9 @@ def replay_detector(folder, weights, stride, sweep=False):
                 filtered = crop_predictions(image, full, [], detect)
                 baseline = unmatched_labels(filtered, boxes)
                 hits = len(boxes) - len(baseline)
-                totals["full"][:3] += (hits, len(filtered)-hits, len(baseline))
+                counts = (hits, len(filtered)-hits, len(baseline))
+                totals["full"][:3] += counts
+                per_clip["full"] += counts
                 if sweep:
                     # Rotate execution order to spread the cost of switching sizes.
                     i = frames % len(sizes)
@@ -371,11 +375,14 @@ def replay_detector(folder, weights, stride, sweep=False):
                     start = time.perf_counter()
                     birds = crop_predictions(image, full, crops, crop_detect)
                     times[key].append(full_ms + 1000 * (time.perf_counter() - start))
-                    totals[key] += match_boxes(birds, boxes, crops, by_size[key],
-                                               baseline=baseline, breakdown=breakdown[key])
+                    counts = match_boxes(birds, boxes, crops, by_size[key],
+                                         baseline=baseline, breakdown=breakdown[key])
+                    totals[key] += counts
+                    per_clip[key] += counts[:3]
                 frames += 1
         finally:
             cap.release()
+        clip_results.append(per_clip)
 
     result = dict(clips=len(clips), frames=frames, stride=stride, extra_calls_per_method=calls[320 if sweep else "motion"],
                   sha256=hashlib.sha256(weights.read_bytes()).hexdigest())
@@ -387,6 +394,8 @@ def replay_detector(folder, weights, stride, sweep=False):
             result[key].update(full_vs_merged=breakdown[key],
                                enclosed_by_size=by_size[key], enclosed=int(inside), missed_enclosed=int(missed),
                                missed_not_enclosed=int(fn - missed))
+    if not sweep:
+        result["selective_vs_compact"] = paired_clip_gain(clip_results, "selective", "compact")
     return result
 
 
@@ -423,7 +432,7 @@ class Confirmation:
 
 
 
-ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded")
+ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded", "dwell")
 
 
 class ReplayAssociation:
@@ -438,6 +447,7 @@ class ReplayAssociation:
         self.mode = mode
         self.tracks = {}
         self.next_id = 1
+        self.dwell = {}
 
     def update(self, birds, index, fps):
         from model import Track, bbox_center
@@ -448,6 +458,7 @@ class ReplayAssociation:
         now = index/fps
         self.tracks = {i: t for i, t in self.tracks.items()
                        if now-t.history[-1][0] <= config.LOST_TARGET_S+1e-9}
+        self.dwell = {i: v for i, v in self.dwell.items() if i in self.tracks}
         previous = list(self.tracks.values())
 
         def cost(track, bird):
@@ -470,7 +481,7 @@ class ReplayAssociation:
         matches = {}
         if previous and birds:
             costs = [[cost(track, bird) for bird in birds] for track in previous]
-            if self.mode in ("hybrid", "guarded"):
+            if self.mode in ("hybrid", "guarded", "dwell"):
                 # Prefer the longer velocity history only for competing matches.
                 valid = np.array(costs) < 1e9
                 competing = (valid.sum(axis=0) > 1) | (valid.sum(axis=1)[:, None] > 1)
@@ -495,6 +506,14 @@ class ReplayAssociation:
             track.history.append((now, center))
             track.target = bird
             output = dict(bird, track_id=track.number)
+            still = False
+            if self.mode == "dwell":
+                anchor, start, last, count = self.dwell.get(track.number, (center, now, now, 0))
+                if math.dist(center, anchor) > 2 or now-last > 2/fps+1e-9:
+                    anchor, start, count = center, now, 0
+                count += 1
+                self.dwell[track.number] = (anchor, start, now, count)
+                still = count >= 8 and now-start >= .4-1e-9
             if len(track.history) == 5 and now-track.history[0][0] <= 8/fps+1e-9:
                 times = np.array([t for t, _ in track.history])-now
                 points = np.array([point for _, point in track.history])
@@ -502,7 +521,7 @@ class ReplayAssociation:
                 velocity = centered @ points/(centered @ centered)
                 fit = points.mean(axis=0)-times.mean()*velocity
                 displacement = np.linalg.norm(velocity) * (times[-1]-times[0])
-                if self.mode != "guarded" or displacement >= 6:
+                if not still and (self.mode != "guarded" or displacement >= 6):
                     output["forecast"] = fit+5/fps*velocity
             visible.append(output)
         return visible
@@ -515,6 +534,7 @@ def score_association(labels, outputs):
 
     switches = transitions = reappearances = eligible = supported = matched = false_forecasts = 0
     errors = []
+    speed_rows = {key: dict(eligible=0, supported=0) for key in ("under1", "1to5", "5plus")}
     for index, boxes in labels.items():
         # Count unmatched forecast boxes on every labeled frame, including empty ones.
         forecasts = [b for b in outputs.get(index, []) if "forecast" in b]
@@ -524,6 +544,11 @@ def score_association(labels, outputs):
         for i, (index, _) in enumerate(run):
             valid_origin = 8 <= i < len(run)-5
             eligible += int(valid_origin)
+            if valid_origin:
+                points = np.array([center for _, center in run[i-4:i+1]])
+                speed = float(np.median(np.linalg.norm(np.diff(points, axis=0), axis=1)))
+                group = "under1" if speed < 1 else "1to5" if speed < 5 else "5plus"
+                speed_rows[group]["eligible"] += 1
             x, y, u, v = labels[index][0]
             candidates = [b for b in outputs.get(index, [])
                           if compute_iou(b["bbox"], (x, y, u-x, v-y)) >= .5]
@@ -539,10 +564,11 @@ def score_association(labels, outputs):
             last_id, last_index = identity, index
             if valid_origin and "forecast" in bird:
                 supported += 1
+                speed_rows[group]["supported"] += 1
                 errors.append(float(np.linalg.norm(bird["forecast"]-np.array(run[i+5][1]))))
     return dict(matched=matched, transitions=transitions, singleton_id_changes=switches,
                 post_gap_matches=reappearances, eligible=eligible, supported=supported,
-                unmatched_forecast_boxes=false_forecasts, errors=errors)
+                unmatched_forecast_boxes=false_forecasts, errors=errors, by_speed=speed_rows)
 
 
 
@@ -552,26 +578,27 @@ def synthetic_association():
 
     rng = np.random.default_rng(1220)
     summary = {}
-    for scenario in ("cross", "gap", "clutter"):
+    for scenario in ("cross", "gap", "clutter", "slow", "jitter_clutter"):
         totals = {key: dict(transitions=0, changes=0, forecast_origins=0,
                             clutter_forecasts=0) for key in ASSOCIATION_MODES}
         for _ in range(40):
             trackers = {name: ReplayAssociation(name) for name in totals}
             last = {name: {} for name in totals}
             gap_start = int(rng.integers(21, 28))
-            speed = float(rng.uniform(4, 19))
+            speed = float(rng.uniform(.1, 1) if scenario == "slow" else rng.uniform(4, 19))
             size = int(rng.integers(12, 40))
             offset = float(rng.uniform(0, 8))
             for i in range(51):
                 records = []
                 for identity, x, y in ((1, 640+speed*(i-25), 360-offset),
                                        (2, 640-speed*(i-25), 360+offset)):
-                    if scenario != "cross" and identity == 1 and gap_start <= i < gap_start+4:
+                    if scenario in ("gap", "clutter", "jitter_clutter") and identity == 1 and gap_start <= i < gap_start+4:
                         continue
                     jx, jy = rng.normal(0, 2, 2)
                     records.append((identity, dict(bbox=(x-size/2+jx, y-size/2+jy, size, size), conf=.8)))
-                if scenario == "clutter" and 16 <= i <= 35:
-                    records.append((0, dict(bbox=(630, 350, size, size), conf=.2)))
+                if scenario in ("clutter", "jitter_clutter") and 16 <= i <= 35:
+                    jx, jy = rng.normal(0, 1, 2) if scenario == "jitter_clutter" else (0, 0)
+                    records.append((0, dict(bbox=(630+jx, 350+jy, size, size), conf=.2)))
                 rng.shuffle(records)
                 for key, tracker in trackers.items():
                     output = tracker.update([bird for _, bird in records], i, 25)
@@ -701,7 +728,10 @@ def replay_confirmation(folder, weights, tracking=False):
     tracking_summary = {}
     if tracking:
         for key, rows in tracking_rows.items():
-            values = {name: sum(r[name] for r in rows) for name in rows[0] if name != "errors"}
+            values = {name: sum(r[name] for r in rows) for name in rows[0] if name not in ("errors", "by_speed")}
+            values["by_speed"] = {group: {metric: sum(r["by_speed"][group][metric] for r in rows)
+                                           for metric in counts}
+                                  for group, counts in rows[0]["by_speed"].items()}
             errors = [e for row in rows for e in row["errors"]]
             values["mean_error_px"] = float(np.mean(errors)) if errors else None
             values["supported_clips"] = sum(r["supported"] > 0 for r in rows)

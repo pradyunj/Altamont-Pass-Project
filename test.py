@@ -89,6 +89,18 @@ class AssociationTests(unittest.TestCase):
                 self.assertEqual(bird["track_id"], 1)
             self.assertEqual("forecast" in bird, expected)
 
+    def test_dwell_filter_needs_sustained_stationary_track(self):
+        tracker = ReplayAssociation("dwell")
+        for i in range(11):
+            bird = tracker.update([self.bird(20)], i, 25)[0]
+            self.assertEqual("forecast" in bird, 4 <= i < 10)
+        bird = tracker.update([self.bird(23)], 11, 25)[0]
+        self.assertEqual(bird["track_id"], 1)
+        self.assertIn("forecast", bird)
+        for i in range(12, 18):
+            tracker.update([], i, 25)
+        self.assertTrue("forecast" not in tracker.update([self.bird(23)], 18, 25)[0])
+
     def test_competing_tracks_follow_direction_when_order_flips(self):
         tracker = ReplayAssociation("hybrid")
         for i in range(5):
@@ -111,6 +123,7 @@ class AssociationTests(unittest.TestCase):
         result = score_association(labels, out)
         self.assertEqual((result["eligible"], result["supported"]), (1, 1))
         self.assertAlmostEqual(result["errors"][0], 0)
+        self.assertEqual(result["by_speed"]["1to5"], dict(eligible=1, supported=1))
         self.assertEqual(result["singleton_id_changes"], 0)
         out[8][0]["track_id"] = 100
         self.assertEqual(score_association(labels, out)["singleton_id_changes"], 2)
