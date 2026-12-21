@@ -402,14 +402,19 @@ class Confirmation:
 
 
 
+ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded")
+
+
 class ReplayAssociation:
     """Detector-only IDs using the app's assignment cost or a size-aware variant.
 
     Offline comparison only: no optical tracking, motion gate or species voting.
     """
 
-    def __init__(self, adaptive=False):
-        self.adaptive = adaptive
+    def __init__(self, mode="base"):
+        if mode not in ASSOCIATION_MODES:
+            raise ValueError("Unknown association mode")
+        self.mode = mode
         self.tracks = {}
         self.next_id = 1
 
@@ -425,7 +430,7 @@ class ReplayAssociation:
         previous = list(self.tracks.values())
 
         def cost(track, bird):
-            if not self.adaptive:
+            if self.mode == "base":
                 return track.cost(bird, now)
             last_t, last = track.history[-1]
             elapsed = now-last_t
@@ -444,6 +449,18 @@ class ReplayAssociation:
         matches = {}
         if previous and birds:
             costs = [[cost(track, bird) for bird in birds] for track in previous]
+            if self.mode in ("hybrid", "guarded"):
+                # Prefer the longer velocity history only for competing matches.
+                valid = np.array(costs) < 1e9
+                competing = (valid.sum(axis=0) > 1) | (valid.sum(axis=1)[:, None] > 1)
+                for i, j in zip(*np.where(valid & competing)):
+                    distance = previous[i].cost(birds[j], now)
+                    if distance < 1e9:
+                        elapsed = now - previous[i].history[-1][0]
+                        limit = 10 + (360 if len(previous[i].history) == 1 else 180)*elapsed
+                        costs[i][j] = distance / limit
+                    else:
+                        costs[i][j] += 1
             rows, cols = linear_sum_assignment(costs)
             matches = {j: previous[i] for i, j in zip(rows, cols) if costs[i][j] < 1e9}
         visible = []
@@ -463,7 +480,9 @@ class ReplayAssociation:
                 centered = times-times.mean()
                 velocity = centered @ points/(centered @ centered)
                 fit = points.mean(axis=0)-times.mean()*velocity
-                output["forecast"] = fit+5/fps*velocity
+                displacement = np.linalg.norm(velocity) * (times[-1]-times[0])
+                if self.mode != "guarded" or displacement >= 6:
+                    output["forecast"] = fit+5/fps*velocity
             visible.append(output)
         return visible
 
@@ -514,9 +533,9 @@ def synthetic_association():
     summary = {}
     for scenario in ("cross", "gap", "clutter"):
         totals = {key: dict(transitions=0, changes=0, forecast_origins=0,
-                            clutter_forecasts=0) for key in ("base", "adaptive")}
+                            clutter_forecasts=0) for key in ASSOCIATION_MODES}
         for _ in range(40):
-            trackers = {name: ReplayAssociation(name == "adaptive") for name in totals}
+            trackers = {name: ReplayAssociation(name) for name in totals}
             last = {name: {} for name in totals}
             gap_start = int(rng.integers(21, 28))
             speed = float(rng.uniform(4, 19))
@@ -573,7 +592,8 @@ def replay_confirmation(folder, weights, tracking=False):
     clip_results = []
     support = {key: [0, 0, 0, 0] for key in ("high", "low", "motion10")}
     observed_errors = {key: [] for key in support}
-    tracking_rows = {key: [] for key in ("high_base", "high_adaptive", "low_base", "low_adaptive")}
+    tracking_rows = {f"{level}_{mode}": [] for level in ("high", "low")
+                     for mode in ASSOCIATION_MODES}
     frames = decoded = 0
     times = []
     clips = {}
@@ -598,7 +618,7 @@ def replay_confirmation(folder, weights, tracking=False):
             gate, history = MotionGate(), Confirmation()
             first = {}
             observed = {key: {} for key in support}
-            trackers = {key: ReplayAssociation(key.endswith("adaptive")) for key in tracking_rows} if tracking else {}
+            trackers = {key: ReplayAssociation(key.split("_")[1]) for key in tracking_rows} if tracking else {}
             track_outputs = {key: {} for key in trackers}
             per_clip = {key: np.zeros(3, dtype=int) for key in keys}
             try:

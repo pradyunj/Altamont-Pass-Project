@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from research import (ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
+from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
                       grid_windows, match_boxes, score, single_window,
                       paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
@@ -63,15 +63,30 @@ class AssociationTests(unittest.TestCase):
         return dict(bbox=(x, 10, size, size), conf=.8)
 
     def test_gap_and_expiration(self):
-        for adaptive in (False, True):
-            tracker = ReplayAssociation(adaptive)
+        for mode in ASSOCIATION_MODES:
+            tracker = ReplayAssociation(mode)
             identity = tracker.update([self.bird(20)], 0, 25)[0]["track_id"]
             tracker.update([], 1, 25)
             self.assertEqual(tracker.update([self.bird(24)], 2, 25)[0]["track_id"], identity)
             self.assertNotEqual(tracker.update([self.bird(24)], 16, 25)[0]["track_id"], identity)
 
+    def test_motion_guard_keeps_identity_but_skips_jitter(self):
+        for step, expected in [(0, False), (1, False), (2, True)]:
+            tracker = ReplayAssociation("guarded")
+            for i in range(5):
+                bird = tracker.update([self.bird(step*i + i%2)], i, 25)[0]
+                self.assertEqual(bird["track_id"], 1)
+            self.assertEqual("forecast" in bird, expected)
+
+    def test_competing_tracks_follow_direction_when_order_flips(self):
+        tracker = ReplayAssociation("hybrid")
+        for i in range(5):
+            detections = [self.bird(5*i), self.bird(32-5*i)]
+            out = tracker.update(sorted(detections, key=lambda b: b["bbox"]), i, 25)
+        self.assertEqual([b["track_id"] for b in out], [2, 1])
+
     def test_assignment_cannot_reuse_id(self):
-        tracker = ReplayAssociation(True)
+        tracker = ReplayAssociation("adaptive")
         tracker.update([self.bird(20)], 0, 25)
         out = tracker.update([self.bird(23), self.bird(24)], 1, 25)
         self.assertEqual(len({b["track_id"] for b in out}), 2)
