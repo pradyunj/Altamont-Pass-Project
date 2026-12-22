@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
-                      grid_windows, match_boxes, unmatched_labels, score, single_window,
+                      score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
                       paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
@@ -66,6 +66,39 @@ class SingleWindowTests(unittest.TestCase):
         mask[-15:, -15:] = 255
         mask[:5, :5] = 255
         self.assertEqual(single_window(mask), [(960, 400, 1280, 720)])
+
+
+class IdentityTests(unittest.TestCase):
+    @staticmethod
+    def bird(track, x=0, **extra):
+        return dict(track_id=track, bbox=(x, 0, 10, 10), conf=.9, **extra)
+
+    def test_gap_recovery_switch_and_terminal_loss(self):
+        labels = {i: [(1, 0, 0, 10, 10)] for i in range(7)}
+        out = {0: [self.bird(6)], 2: [self.bird(6)], 5: [self.bird(7)]}
+        result = score_identities(labels, out)
+        self.assertEqual((result["gaps"], result["fragments"], result["same_id_recoveries"]), (3, 2, 1))
+        self.assertEqual((result["transitions"], result["switches"]), (2, 1))
+
+    def test_reordered_labels_and_duplicate_forecast(self):
+        a, b = (10, 0, 0, 10, 10), (20, 30, 0, 40, 10)
+        labels = {i: [a, b] if i % 2 == 0 else [b, a] for i in range(14)}
+        duplicate = dict(self.bird(4, forecast=(5, 5)), conf=.5)
+        out = {8: [duplicate, self.bird(2, 30, forecast=(38, 9)), self.bird(1)],
+               9: [self.bird(1, 30), self.bird(2)]}
+        result = score_identities(labels, out)
+        self.assertEqual((result["eligible"], result["supported"], result["errors"]), (2, 1, [5.]))
+        self.assertEqual((result["matched"], result["switches"], result["unmatched_forecast_boxes"]), (4, 2, 1))
+
+    def test_missing_annotation_breaks_continuity(self):
+        labels = {i: [(1, 0, 0, 10, 10)] for i in range(14)}
+        labels[7] = []
+        out = {6: [self.bird(1)], 7: [self.bird(1, forecast=(5, 5))], 8: [self.bird(3)]}
+        result = score_identities(labels, out)
+        self.assertEqual((result["transitions"], result["eligible"], result["unmatched_forecast_boxes"]), (0, 0, 1))
+        labels[7] = labels[6] * 2
+        with self.assertRaises(ValueError):
+            score_identities(labels, out)
 
 
 class AssociationTests(unittest.TestCase):
@@ -292,7 +325,8 @@ class GridTests(unittest.TestCase):
         for phase in range(12):
             grid = list(grid_windows(windows, (720, 1280), phase))
             locations.add(grid[0][:2])
-            for (x, y, u, v), (a, b, c, d) in zip(grid, windows, strict=True):
+            self.assertEqual(len(grid), len(windows))
+            for (x, y, u, v), (a, b, c, d) in zip(grid, windows):
                 self.assertEqual((u-x, v-y), (c-a, d-b))
                 self.assertTrue(0 <= x < u <= 1280 and 0 <= y < v <= 720)
         self.assertEqual(len(locations), 12)

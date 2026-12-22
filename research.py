@@ -571,6 +571,76 @@ class ReplayAssociation:
         return visible
 
 
+def score_identities(labels, outputs):
+    """Score one clip of (ID, x1, y1, x2, y2) labels against ReplayAssociation.
+
+    Match all detections once in confidence order. A fragment is a return
+    after a missed run while continuously annotated. Gaps include terminal
+    losses. Five-frame endpoint errors use the labeled identity at the
+    origin, regardless of which detections the tracker used for its fit.
+    """
+    from model import bbox_center, compute_iou
+
+    truth = {}
+    for index, rows in labels.items():
+        boxes = {}
+        for identity, x, y, u, v in rows:
+            if identity is None or identity in boxes or not (x < u and y < v):
+                raise ValueError("Expected unique labeled identities and positive boxes")
+            boxes[identity] = (x, y, u-x, v-y)
+        truth[index] = boxes
+
+    matched = transitions = switches = gaps = fragments = recoveries = 0
+    eligible = unmatched = 0
+    errors = []
+    last = {}
+    previous = None
+    for index, boxes in sorted(truth.items()):
+        if previous is None or index != previous+1:
+            last.clear()
+        previous = index
+        last = {key: value for key, value in last.items() if key in boxes}
+        birds = outputs.get(index, [])
+        if len({b["track_id"] for b in birds}) != len(birds):
+            raise ValueError("Repeated tracker ID in one frame")
+        remaining = boxes.copy()
+        assigned = {}
+        for bird in sorted(birds, key=lambda b: -b["conf"]):
+            overlaps = {key: compute_iou(bird["bbox"], box) for key, box in remaining.items()}
+            if overlaps and max(overlaps.values()) >= .5:
+                key = max(overlaps, key=overlaps.get)
+                assigned[key] = bird
+                del remaining[key]
+            elif "forecast" in bird:
+                unmatched += 1
+
+        matched += len(assigned)
+        for key in boxes:
+            valid = all(key in truth.get(t, {}) for t in range(index-8, index+6))
+            eligible += int(valid)
+            if key not in assigned:
+                if key in last and last[key][0] == index-1:
+                    gaps += 1
+                continue
+            bird = assigned[key]
+            track = bird["track_id"]
+            if key in last:
+                frame, old = last[key]
+                transitions += 1
+                switches += int(track != old)
+                if frame < index-1:
+                    fragments += 1
+                    recoveries += int(track == old)
+            last[key] = (index, track)
+            if valid and "forecast" in bird:
+                target = bbox_center(truth[index+5][key])
+                errors.append(math.dist(bird["forecast"], target))
+    return dict(matched=matched, transitions=transitions, switches=switches,
+                gaps=gaps, fragments=fragments, post_gap_matches=fragments,
+                same_id_recoveries=recoveries, eligible=eligible, supported=len(errors),
+                unmatched_forecast_boxes=unmatched, errors=errors)
+
+
 def score_association(labels, outputs):
     """Singleton-run continuity and forecast coverage; labels never drive assignment."""
     from model import compute_iou
