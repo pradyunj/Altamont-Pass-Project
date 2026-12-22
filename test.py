@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
-                      score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
+                      projected_hits, score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
                       trajectory_intervals, paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
@@ -415,6 +415,19 @@ class CropTests(unittest.TestCase):
         with patch("model.find_birds", side_effect=[[full], [crop]]):
             birds = motion_roi_birds(None, False, source, self.mask, self.mask)
         self.assertEqual(birds, [dict(full, conf=.9)])
+
+
+class ProjectedEntryTests(unittest.TestCase):
+    def test_intersection_between_frames_tangency_and_stops(self):
+        paths = [[(-2, y), (2, y)] for y in (0, 1, 1.1)]
+        paths += [[(2, 0), (2, 0)], [(0, 0), (0, 0)], [(2, 0), (3, 0)]]
+        self.assertEqual(projected_hits(paths, (0, 0), 1).tolist(),
+                         [True, True, False, False, True, False])
+
+    def test_invalid_paths(self):
+        for path in ([(0, 0)], [(0, 0), (np.nan, 1)]):
+            with self.assertRaises(ValueError):
+                projected_hits([path], (0, 0), 1)
 
 
 class WarningTests(unittest.TestCase):

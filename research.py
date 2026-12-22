@@ -142,6 +142,62 @@ def review_batch(manifest, required_lead):
                 site_days={group: summarize([v]) for group, v in groups.items()})
 
 
+def projected_hits(paths, center, radius):
+    """Any line segment touching a 2D disk, including initial occupancy."""
+    import numpy as np
+
+    points = np.asarray(paths, dtype=float)
+    hub = np.asarray(center, dtype=float)
+    if (points.ndim != 3 or points.shape[1] < 2 or points.shape[2] != 2
+            or hub.shape != (2,) or not np.isfinite(points).all()
+            or not np.isfinite(hub).all() or not math.isfinite(radius) or radius <= 0):
+        raise ValueError("Expected finite paths, center and positive radius")
+    start = points[:, :-1]-hub
+    step = np.diff(points, axis=1)
+    squared = (step*step).sum(axis=2)
+    fraction = np.divide(-(start*step).sum(axis=2), squared,
+                         out=np.zeros_like(squared), where=squared > 0)
+    closest = start+np.clip(fraction, 0, 1)[:, :, None]*step
+    return ((closest*closest).sum(axis=2) <= radius**2).any(axis=1)
+
+
+def synthetic_entry(seed=415):
+    """One forecast per independent synthetic track. Never issues a command."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    # Five 10 Hz observations. Future acceleration begins at the forecast origin.
+    times = np.arange(-4, 1)/10
+    design = np.column_stack((np.ones(5), times))
+    fit = np.linalg.pinv(design)
+    future = np.arange(21)[:, None]/10
+    summary = {}
+    for acceleration in (0, 15, 45):
+        truth, scores = [], []
+        for _ in range(500):
+            position = np.array([-110., rng.uniform(10, 90)])
+            velocity = np.array([80., rng.normal(0, 10)])
+            observed = position+times[:, None]*velocity+rng.normal(0, 3, (5, 2))
+            actual = position+future*velocity+.5*future**2*rng.normal(0, acceleration, 2)
+            truth.append(projected_hits(actual[None], (0, 0), 50)[0])
+            # Perturb the five measurements jointly through the fit to preserve
+            # the covariance between estimated position and velocity.
+            samples = observed+rng.normal(0, 3, (256, 5, 2))
+            estimates = fit @ np.concatenate((observed[None], samples))
+            straight = estimates[:, :1]+future*estimates[:, 1:]
+            curved = straight[1:]+.5*future**2*rng.normal(0, 15, (256, 1, 2))
+            hits = projected_hits(straight, (0, 0), 50)
+            scores.append((float(hits[0]), hits[1:].mean(), projected_hits(curved, (0, 0), 50).mean()))
+        y = np.asarray(truth)
+        row = dict(entries=int(y.sum()), tracks=len(y))
+        for name, p in zip(("point", "measurement", "acceleration"), np.asarray(scores).T):
+            warn = p >= .5
+            row[name] = dict(brier=float(np.mean((p-y)**2)), misses=int((~warn & y).sum()),
+                             false_alerts=int((warn & ~y).sum()))
+        summary[acceleration] = row
+    return summary
+
+
 def synthetic():
     """Replay one noisy bird at 10 Hz. Only the offline warning switch changes."""
     import io
@@ -1283,6 +1339,7 @@ if __name__ == "__main__":
     mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
     mode.add_argument("--review", type=Path, help="CSV manifest of reviewed telemetry clips")
     mode.add_argument("--association-synthetic", action="store_true", help="stress two known synthetic identities")
+    mode.add_argument("--entry-synthetic", action="store_true", help="score simulated 2D entry probabilities")
     mode.add_argument("--synthetic", action="store_true", help="compare warning delays on simulated flights")
     mode.add_argument("--quiet", action="store_true", help="reviewed clip with no projected entry")
     mode.add_argument("--entry", type=float, help="first projected crossing, in seconds")
@@ -1338,10 +1395,10 @@ if __name__ == "__main__":
             result = compare_crops(args.crops)
         print(json.dumps(result, indent=2))
         raise SystemExit
-    if args.association_synthetic:
+    if args.association_synthetic or args.entry_synthetic:
         if args.log or args.track is not None:
             parser.error("Synthetic checks take no file or track")
-        print(json.dumps(synthetic_association(), indent=2))
+        print(json.dumps(synthetic_entry() if args.entry_synthetic else synthetic_association(), indent=2))
         raise SystemExit
     if args.synthetic:
         if args.log or args.track is not None:
