@@ -6,7 +6,7 @@ import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
                       score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
-                      paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
+                      trajectory_intervals, paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
 
@@ -170,6 +170,25 @@ class AssociationTests(unittest.TestCase):
         self.assertEqual(result["singleton_id_changes"], 0)
         out[8][0]["track_id"] = 100
         self.assertEqual(score_association(labels, out)["singleton_id_changes"], 2)
+
+
+class IntervalTests(unittest.TestCase):
+    def test_clip_maximum_and_origin_weighting(self):
+        run = [(i, 0) for i in range(8)]
+        cal = {i: [run] for i in range(9)}
+        result = trajectory_intervals(cal, {"a": [run], "b": [[(2*i, 0) for i in range(8)]]}, (2, 4))
+        self.assertEqual(result[2]["origins"], 4)
+        stationary = result[2]["methods"]["stationary"]
+        self.assertEqual(stationary, dict(ade=2.25, fde=3., radius=2., clips_covered=1))
+        self.assertEqual(result[2]["methods"]["linear"]["fde"], 0.)
+        self.assertEqual(result[4]["origins"], 0)
+
+    def test_disjoint_clips_and_insufficient_calibration(self):
+        clip = {"a": [[(0, 0)]*6]}
+        with self.assertRaises(ValueError):
+            trajectory_intervals(clip, clip)
+        values = trajectory_intervals(clip, {"b": clip["a"]}, (1,))
+        self.assertIsNone(values[1]["methods"]["linear"]["radius"])
 
 
 class ForecastTests(unittest.TestCase):

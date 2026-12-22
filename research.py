@@ -1064,6 +1064,66 @@ def extrapolate_recent(points, steps, fps):
     return recent[-1], fit+steps*slope, fit+effective*slope
 
 
+def trajectory_intervals(calibration, evaluation, horizons=(5, 13, 25, 50, 125), fps=25, coverage=.90):
+    """Use clip maxima for simultaneous endpoint disks at each horizon.
+
+    Each split maps clip IDs to lists of contiguous, single-ID center runs.
+    Intervals apply separately per method and horizon, conditional on having
+    enough observations. No distributional claim across sites or cameras.
+    """
+    import numpy as np
+
+    if not calibration or not evaluation or calibration.keys() & evaluation.keys():
+        raise ValueError("Use two nonempty disjoint clip sets")
+    if not 0 < coverage < 1 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected a positive FPS and coverage between zero and one")
+    results = {}
+    for n in horizons:
+        if not isinstance(n, int) or n < 1:
+            raise ValueError("Use positive integer frame offsets")
+
+        def errors(clips):
+            by_clip = []
+            for runs in clips.values():
+                rows = []
+                for run in runs:
+                    points = np.asarray(run, dtype=float)
+                    if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all():
+                        raise ValueError("Expected finite two-dimensional centers")
+                    if len(points) < n+5:
+                        continue
+                    windows = np.lib.stride_tricks.sliding_window_view(points, n+5, axis=0)
+                    recent, future = windows[:, :, :5], windows[:, :, 5:]
+                    velocity = (recent @ np.arange(-2, 3)) / 10
+                    fit = recent.mean(axis=2)+2*velocity
+                    steps = np.arange(1, n+1)
+                    rate = math.log(2)/(.25*fps)
+                    decay = -np.expm1(-rate*steps)/rate
+                    paths = (recent[:, :, -1:], fit[:, :, None]+velocity[:, :, None]*steps,
+                             fit[:, :, None]+velocity[:, :, None]*decay)
+                    rows.append(np.stack([np.linalg.norm(p-future, axis=1) for p in paths], axis=1))
+                if rows:
+                    by_clip.append(np.concatenate(rows))
+            return by_clip
+
+        cal, test = errors(calibration), errors(evaluation)
+        rank = math.ceil((len(cal)+1)*coverage)
+        result = dict(seconds=n/fps, calibration_clips=len(cal), evaluation_clips=len(test),
+                      origins=sum(map(len, test)), methods={})
+        results[n] = result
+        if not test:
+            continue
+        pooled = np.concatenate(test)
+        for i, name in enumerate(("stationary", "linear", "decay")):
+            maxima = sorted(float(r[:, i, -1].max()) for r in cal)
+            radius = maxima[rank-1] if rank <= len(cal) else None
+            result["methods"][name] = dict(
+                ade=float(pooled[:, i].mean()), fde=float(pooled[:, i, -1].mean()),
+                radius=radius, clips_covered=None if radius is None else
+                sum(int(r[:, i, -1].max() <= radius) for r in test))
+    return results
+
+
 def apparent_shift(before, after):
     """Approximate background translation; weak estimates are explicitly unknown."""
     import cv2
