@@ -101,6 +101,16 @@ class AssociationTests(unittest.TestCase):
             tracker.update([], i, 25)
         self.assertTrue("forecast" not in tracker.update([self.bird(23)], 18, 25)[0])
 
+    def test_cluster_ignores_one_outlier_but_releases_a_departing_track(self):
+        tracker = ReplayAssociation("cluster")
+        for i in range(11):
+            bird = tracker.update([self.bird(24 if i == 5 else 20)], i, 25)[0]
+        self.assertNotIn("forecast", bird)
+        for i in range(11, 15):
+            bird = tracker.update([self.bird(20+2*(i-10))], i, 25)[0]
+        self.assertIn("forecast", bird)
+        self.assertEqual(bird["track_id"], 1)
+
     def test_competing_tracks_follow_direction_when_order_flips(self):
         tracker = ReplayAssociation("hybrid")
         for i in range(5):
@@ -390,9 +400,32 @@ class WarningTests(unittest.TestCase):
                              (3, 1, 1, 1))
             self.assertEqual(result["false_starts_per_hour"], 1440)
             self.assertEqual(result["median_detected_lead_s"], 6)
+            self.assertIsNone(result["serial_on_time"])
+            for path in (folder/"early.csv", folder/"late.csv", folder/"miss.csv"):
+                data = path.read_text().splitlines()
+                path.write_text(data[0]+",process_ms\n"+"\n".join(line+",100" for line in data[1:]))
+            timed = review_batch(manifest, 10)["pooled"]
+            self.assertEqual((timed["on_time"], timed["serial_on_time"]), (1, 0))
+            self.assertEqual(timed["serial_timed_encounters"], 3)
             manifest.write_text(header+rows+"dup,c,quiet.csv,quiet,5,,\n")
             with self.assertRaises(ValueError):
                 review_batch(manifest, 5)
+
+    def test_serial_lead_accounts_for_backlog_and_idle_time(self):
+        rows = self.rows("", "", "1", "", "")
+        self.assertIsNone(score(rows, 4, 1)["serial_lead_s"])
+        for row, cost in zip(rows, [1500, 1500, 250, 0, 0]):
+            row["process_ms"] = cost
+        result = score(rows, 4, 1)
+        self.assertEqual(result["lead_seconds"], 2)
+        self.assertEqual(result["serial_lead_s"], .75)
+        rows[0]["process_ms"] = rows[1]["process_ms"] = 0
+        self.assertEqual(score(rows, 4, 1)["serial_lead_s"], 1.75)
+        rows[2]["process_ms"] = 2300
+        self.assertEqual(score(rows, 4, 1)["serial_lead_s"], 0)
+        rows[2]["process_ms"] = float("nan")
+        with self.assertRaises(ValueError):
+            score(rows, 4, 1)
 
     def test_wrong_bird_and_hold_do_not_count(self):
         result = score(self.rows("2", "-", "", "1"), entry=3, track=1)

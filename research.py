@@ -22,6 +22,9 @@ def score(rows, entry=None, track=None):
     starts = 0
     first = None
     other = False
+    ready = 0.
+    timed = None
+    delivered = None
     for number, row in enumerate(rows, 1):
         t = float(row["time_s"])
         if int(row["frame"]) != number or not math.isfinite(t):
@@ -29,6 +32,16 @@ def score(rows, entry=None, track=None):
         if (last is None and t != 0) or (last is not None and t <= last):
             raise ValueError("Video time must start at zero and increase")
         last = t
+        has_time = "process_ms" in row
+        if timed is not None and timed != has_time:
+            raise ValueError("Incomplete processing times")
+        timed = has_time
+        if timed:
+            cost = float(row["process_ms"])
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError("Invalid processing time")
+            # Serial replay, one worker, no dropped frames or decoder overhead.
+            ready = max(t, ready) + cost/1000
         if row["curtailing"] not in ("0", "1"):
             raise ValueError("Expected binary curtailing state")
         on = row["curtailing"] == "1"
@@ -40,6 +53,7 @@ def score(rows, entry=None, track=None):
         if entry is not None and entry - TTC_CRITICAL_S <= t < entry:
             if first is None and track in ids:
                 first = t
+                delivered = ready if timed else None
             other |= bool(ids - {track})
 
     if not last or (entry is not None and entry > last):
@@ -47,6 +61,8 @@ def score(rows, entry=None, track=None):
     if entry is None:
         return dict(quiet_seconds=last, false_starts=starts, starts_per_hour=3600*starts/last)
     return dict(missed=first is None, lead_seconds=0 if first is None else entry-first,
+                serial_lead_s=(max(0., entry-delivered) if delivered is not None
+                               else 0. if timed else None),
                 other_track_warned=other, available_history_seconds=min(entry, TTC_CRITICAL_S))
 
 
@@ -76,7 +92,7 @@ def review_batch(manifest, required_lead):
             if not entries or not math.isfinite(end) or abs(float(entries[-1]["time_s"])-end) > .001:
                 raise ValueError("Telemetry must cover the reviewed interval")
             totals = groups.setdefault(group, dict(quiet_seconds=0., false_starts=0,
-                                                   encounters=0, misses=0, late=0, leads=[]))
+                                                   encounters=0, misses=0, late=0, leads=[], serial=[]))
             if row["kind"] == "quiet":
                 if row["entry_s"] or row["track_id"]:
                     raise ValueError("Quiet clips cannot have encounter labels")
@@ -90,6 +106,8 @@ def review_batch(manifest, required_lead):
                 track = int(row["track_id"]) if row["track_id"] else None
                 result = score(entries, entry, track)
                 totals["encounters"] += 1
+                if result["serial_lead_s"] is not None:
+                    totals["serial"].append(result["serial_lead_s"])
                 if result["missed"]:
                     totals["misses"] += 1
                 else:
@@ -109,7 +127,11 @@ def review_batch(manifest, required_lead):
         misses = sum(v["misses"] for v in values)
         late = sum(v["late"] for v in values)
         leads = [lead for v in values for lead in v["leads"]]
-        return dict(quiet_hours=quiet/3600, false_starts=starts,
+        serial = [lead for v in values for lead in v["serial"]]
+        return dict(serial_timed_encounters=len(serial),
+                    serial_on_time=(sum(t >= required_lead or math.isclose(t, required_lead) for t in serial)
+                                    if entries and len(serial) == entries else None),
+                    quiet_hours=quiet/3600, false_starts=starts,
                     false_starts_per_hour=3600*starts/quiet if quiet else None,
                     encounters=entries, misses=misses, late=late,
                     on_time=entries-misses-late,
@@ -160,13 +182,22 @@ def synthetic():
                         writers[n].writerow(sample.values())
             for n, stream in logs.items():
                 stream.seek(0)
-                rows = csv.DictReader(stream)
-                results[n].append(score(rows, 6, 1) if gap < 0 else score(rows))
+                rows = list(csv.DictReader(stream))
+                if gap < 0:
+                    result = score(rows, 6, 1)
+                    for ms in (50, 150):
+                        result[ms] = score((dict(row, process_ms=ms) for row in rows),
+                                           6, 1)["serial_lead_s"]
+                    results[n].append(result)
+                else:
+                    results[n].append(score(rows))
 
         for n, runs in results.items():
             if gap < 0:
                 print(n, "frames: misses", sum(r["missed"] for r in runs),
-                      "mean lead (s)", round(sum(r["lead_seconds"] for r in runs)/30, 3))
+                      "mean lead (s)", round(sum(r["lead_seconds"] for r in runs)/30, 3),
+                      "serial mean at 50/150 ms", [round(sum(r[ms] for r in runs)/30, 3)
+                                                   for ms in (50, 150)])
             else:
                 counts = [r["false_starts"] for r in runs]
                 print(n, "frames: gap (px)", gap, "starts", sum(counts),
@@ -432,7 +463,7 @@ class Confirmation:
 
 
 
-ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded", "dwell")
+ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded", "dwell", "cluster")
 
 
 class ReplayAssociation:
@@ -481,7 +512,7 @@ class ReplayAssociation:
         matches = {}
         if previous and birds:
             costs = [[cost(track, bird) for bird in birds] for track in previous]
-            if self.mode in ("hybrid", "guarded", "dwell"):
+            if self.mode in ("hybrid", "guarded", "dwell", "cluster"):
                 # Prefer the longer velocity history only for competing matches.
                 valid = np.array(costs) < 1e9
                 competing = (valid.sum(axis=0) > 1) | (valid.sum(axis=1)[:, None] > 1)
@@ -514,6 +545,19 @@ class ReplayAssociation:
                 count += 1
                 self.dwell[track.number] = (anchor, start, now, count)
                 still = count >= 8 and now-start >= .4-1e-9
+            elif self.mode == "cluster":
+                # A single noisy center should not reset the entire dwell window.
+                history = self.dwell.setdefault(track.number, [])
+                if history and index-history[-1][0] > 2:
+                    history.clear()
+                history.append((index, center))
+                while history[0][0] < index-math.ceil(.4*fps):
+                    history.pop(0)
+                if len(history) >= 8 and index-history[0][0] >= .4*fps:
+                    positions = np.array([point for _, point in history])
+                    distances = np.linalg.norm(positions-np.median(positions, axis=0), axis=1)
+                    drift = np.linalg.norm(positions[-4:].mean(axis=0)-positions[:4].mean(axis=0))
+                    still = np.mean(distances <= 3) >= .8 and drift <= 2
             if len(track.history) == 5 and now-track.history[0][0] <= 8/fps+1e-9:
                 times = np.array([t for t, _ in track.history])-now
                 points = np.array([point for _, point in track.history])
@@ -578,14 +622,14 @@ def synthetic_association():
 
     rng = np.random.default_rng(1220)
     summary = {}
-    for scenario in ("cross", "gap", "clutter", "slow", "jitter_clutter"):
+    for scenario in ("cross", "gap", "clutter", "slow", "jitter_clutter", "slow_precise"):
         totals = {key: dict(transitions=0, changes=0, forecast_origins=0,
                             clutter_forecasts=0) for key in ASSOCIATION_MODES}
         for _ in range(40):
             trackers = {name: ReplayAssociation(name) for name in totals}
             last = {name: {} for name in totals}
             gap_start = int(rng.integers(21, 28))
-            speed = float(rng.uniform(.1, 1) if scenario == "slow" else rng.uniform(4, 19))
+            speed = float(rng.uniform(.1, 1) if scenario in ("slow", "slow_precise") else rng.uniform(4, 19))
             size = int(rng.integers(12, 40))
             offset = float(rng.uniform(0, 8))
             for i in range(51):
@@ -594,7 +638,7 @@ def synthetic_association():
                                        (2, 640-speed*(i-25), 360+offset)):
                     if scenario in ("gap", "clutter", "jitter_clutter") and identity == 1 and gap_start <= i < gap_start+4:
                         continue
-                    jx, jy = rng.normal(0, 2, 2)
+                    jx, jy = rng.normal(0, 1 if scenario == "slow_precise" else 2, 2)
                     records.append((identity, dict(bbox=(x-size/2+jx, y-size/2+jy, size, size), conf=.8)))
                 if scenario in ("clutter", "jitter_clutter") and 16 <= i <= 35:
                     jx, jy = rng.normal(0, 1, 2) if scenario == "jitter_clutter" else (0, 0)
