@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
-                      projected_hits, score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
+                      schedule_frames, projected_hits, score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
                       trajectory_intervals, paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
@@ -83,6 +83,7 @@ class IdentityTests(unittest.TestCase):
     def test_reordered_labels_and_duplicate_forecast(self):
         a, b = (10, 0, 0, 10, 10), (20, 30, 0, 40, 10)
         labels = {i: [a, b] if i % 2 == 0 else [b, a] for i in range(14)}
+        self.assertEqual(score_identities(labels, {}, history_frames=10)["eligible"], 0)
         duplicate = dict(self.bird(4, forecast=(5, 5)), conf=.5)
         out = {8: [duplicate, self.bird(2, 30, forecast=(38, 9)), self.bird(1)],
                9: [self.bird(1, 30), self.bird(2)]}
@@ -105,6 +106,17 @@ class AssociationTests(unittest.TestCase):
     @staticmethod
     def bird(x, size=12):
         return dict(bbox=(x, 10, size, size), conf=.8)
+
+    def test_slow_inference_spreads_five_observations(self):
+        with self.assertRaises(ValueError):
+            ReplayAssociation(max_span_frames=3)
+        for span in (8, 9):
+            tracker = ReplayAssociation("hybrid", max_span_frames=span)
+            for i in (0, 2, 4, 6, 9):
+                bird = tracker.update([self.bird(i)], i, 25)[0]
+            self.assertEqual("forecast" in bird, span == 9)
+            if span == 9:
+                np.testing.assert_allclose(bird["forecast"], (20, 16))
 
     def test_gap_and_expiration(self):
         for mode in ASSOCIATION_MODES:
@@ -415,6 +427,22 @@ class CropTests(unittest.TestCase):
         with patch("model.find_birds", side_effect=[[full], [crop]]):
             birds = motion_roi_birds(None, False, source, self.mask, self.mask)
         self.assertEqual(birds, [dict(full, conf=.9)])
+
+
+class SchedulingTests(unittest.TestCase):
+    def test_backlog_and_replacement_at_completion(self):
+        costs = {5: 120, 6: 60, 7: 80, 8: 60, 9: 40}
+        self.assertEqual(schedule_frames(costs, 25), {5: 120, 6: 140, 7: 180, 8: 200, 9: 200})
+        self.assertEqual(schedule_frames(costs, 25, "latest"), {5: 120, 8: 60, 9: 60})
+        self.assertEqual(schedule_frames(costs, 25, "drop"), {5: 120, 8: 60})
+        self.assertEqual(schedule_frames(costs, 25, "alternate"), {5: 120, 7: 120, 9: 80})
+
+    def test_gaps_empty_and_invalid_costs(self):
+        self.assertEqual(schedule_frames({}, 25), {})
+        self.assertEqual(schedule_frames({8: 50, 0: 41}, 25, "latest"), {0: 41, 8: 50})
+        for bad in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                schedule_frames({0: bad}, 25)
 
 
 class ProjectedEntryTests(unittest.TestCase):

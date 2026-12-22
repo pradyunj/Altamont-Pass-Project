@@ -8,6 +8,38 @@ from pathlib import Path
 from config import TTC_CRITICAL_S
 
 
+def schedule_frames(cost_ms, fps, policy="fifo"):
+    """Return processed frame indices and capture-to-completion lag in ms.
+
+    Single worker, one clip. Latest retains one pending frame and replaces it
+    at each arrival. Drop discards all arrivals during processing. Costs are
+    recorded offline and never influence which pending frame is selected.
+    """
+    if not math.isfinite(fps) or fps <= 0 or policy not in ("fifo", "drop", "latest", "alternate"):
+        raise ValueError("Expected a positive FPS and a known queue policy")
+    frames = sorted(cost_ms)
+    if any(not isinstance(i, int) or i < 0 or not math.isfinite(cost_ms[i]) or cost_ms[i] < 0
+           for i in frames):
+        raise ValueError("Expected nonnegative integer frames and finite nonnegative costs")
+    result = {}
+    ready = 0.
+    pos = 0
+    while pos < len(frames):
+        if policy == "latest":
+            while pos+1 < len(frames) and 1000*frames[pos+1]/fps <= ready:
+                pos += 1
+        index = frames[pos]
+        pos += 1
+        release = 1000*index/fps
+        if policy == "drop" and release < ready:
+            continue
+        if policy == "alternate" and (index-frames[0]) % 2:
+            continue
+        ready = max(ready, release)+cost_ms[index]
+        result[index] = ready-release
+    return result
+
+
 def score(rows, entry=None, track=None):
     """Use video time, not wall time. Track must be verified for this run."""
     if entry is None and track is not None:
@@ -528,7 +560,10 @@ class ReplayAssociation:
     Offline comparison only: no optical tracking, motion gate or species voting.
     """
 
-    def __init__(self, mode="base"):
+    def __init__(self, mode="base", *, max_span_frames=8):
+        if type(max_span_frames) is not int or max_span_frames < 4:
+            raise ValueError("Five observations need a span of at least four frames")
+        self.max_span_frames = max_span_frames
         if mode not in ASSOCIATION_MODES:
             raise ValueError("Unknown association mode")
         self.mode = mode
@@ -614,7 +649,7 @@ class ReplayAssociation:
                     distances = np.linalg.norm(positions-np.median(positions, axis=0), axis=1)
                     drift = np.linalg.norm(positions[-4:].mean(axis=0)-positions[:4].mean(axis=0))
                     still = np.mean(distances <= 3) >= .8 and drift <= 2
-            if len(track.history) == 5 and now-track.history[0][0] <= 8/fps+1e-9:
+            if len(track.history) == 5 and now-track.history[0][0] <= self.max_span_frames/fps+1e-9:
                 times = np.array([t for t, _ in track.history])-now
                 points = np.array([point for _, point in track.history])
                 centered = times-times.mean()
@@ -627,7 +662,7 @@ class ReplayAssociation:
         return visible
 
 
-def score_identities(labels, outputs):
+def score_identities(labels, outputs, *, history_frames=8):
     """Score one clip of (ID, x1, y1, x2, y2) labels against ReplayAssociation.
 
     Match all detections once in confidence order. A fragment is a return
@@ -637,6 +672,8 @@ def score_identities(labels, outputs):
     """
     from model import bbox_center, compute_iou
 
+    if type(history_frames) is not int or history_frames < 4:
+        raise ValueError("Expected at least four frames of history")
     truth = {}
     for index, rows in labels.items():
         boxes = {}
@@ -672,7 +709,7 @@ def score_identities(labels, outputs):
 
         matched += len(assigned)
         for key in boxes:
-            valid = all(key in truth.get(t, {}) for t in range(index-8, index+6))
+            valid = all(key in truth.get(t, {}) for t in range(index-history_frames, index+6))
             eligible += int(valid)
             if key not in assigned:
                 if key in last and last[key][0] == index-1:
