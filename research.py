@@ -1,11 +1,100 @@
-"""Compare crop placement or score warnings from reviewed telemetry."""
+"""Replay local bird videos, compare forecasts and score reviewed warnings."""
 import argparse
 import csv
 import json
 import math
+import time
 from pathlib import Path
 
 from config import TTC_CRITICAL_S
+
+
+def paced_replay(cap, count, fps, policy, process, *, clock=time.perf_counter, wait=time.sleep):
+    """Play a contiguous, constant-rate excerpt against a monotonic clock.
+
+    Position cap at the first frame before calling. process(image, offset)
+    must finish synchronously. Offsets and deadlines use the original cadence
+    even when frames are skipped. Never read ahead of a nominal arrival.
+    """
+    if type(count) is not int or count <= 0 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected a positive frame count and FPS")
+    if policy not in ("fifo", "alternate", "latest"):
+        raise ValueError("Unknown paced replay policy")
+    outputs, lag_ms = {}, {}
+    start = clock()
+    for index in range(count):
+        due = start + index/fps
+        while clock() < due:
+            wait(max(0., due-clock()))
+        if not cap.grab():
+            raise ValueError(f"Video ended at offset {index}")
+        if policy == "alternate" and index % 2:
+            continue
+        if policy == "latest" and index+1 < count and clock() >= start + (index+1)/fps:
+            continue
+        ok, image = cap.retrieve()
+        if not ok or image is None:
+            raise ValueError(f"Cannot decode offset {index}")
+        outputs[index] = process(image, index)
+        lag_ms[index] = (clock()-due)*1000
+    return outputs, lag_ms
+
+
+def paced_video(video, weights, *, policy="latest", size=832, frames=125):
+    """Headless local replay. Emit native coordinates and actual delivery lag."""
+    import hashlib
+    import cv2
+    import config
+    from model import load_model, find_birds
+
+    if not video.is_file() or video.suffix.lower() not in (".mp4", ".mov", ".avi"):
+        raise ValueError("Use a local constant-frame-rate MP4, MOV or AVI")
+    if not weights.is_file() or weights.suffix.lower() != ".pt":
+        raise ValueError("Use trusted local .pt weights")
+    if type(frames) is not int or frames < 1 or size not in (320, 512, 640, 832):
+        raise ValueError("Expected a positive frame limit and supported detector size")
+    import torch
+    model, coco = load_model(str(weights.resolve()))
+    if coco or model.names != {0: "bird"}:
+        raise ValueError("Paced replay needs a single-class bird detector")
+    model.add_callback("on_predict_start", lambda _: torch.set_num_threads(3))
+    tracker = ReplayAssociation("hybrid")
+
+    def process(image, index):
+        birds = find_birds(model, False, image, pilot_size=size)
+        merged = crop_predictions(image, birds, [], None)
+        return tracker.update(merged, index, fps)
+
+    cap = cv2.VideoCapture(str(video.resolve()))
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        count = min(frames, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        ok, first = cap.read()
+        if not ok or count < 1 or not math.isfinite(fps) or fps <= 0:
+            raise ValueError("Cannot read video or determine its constant frame rate")
+        find_birds(model, False, first, pilot_size=size)
+        # Reopen instead of relying on approximate keyframe seeking.
+        cap.release()
+        cap = cv2.VideoCapture(str(video.resolve()))
+        outputs, lag = paced_replay(cap, count, fps, policy, process)
+    finally:
+        cap.release()
+    timeline = []
+    for index, birds in outputs.items():
+        tracks = []
+        for bird in birds:
+            track = dict(id=bird["track_id"], xywh=list(map(int, bird["bbox"])),
+                         confidence=bird["conf"])
+            if "forecast" in bird:
+                track["forecast_xy"] = bird["forecast"].tolist()
+                track["remaining_ms"] = 5000/fps-lag[index]
+            tracks.append(track)
+        timeline.append(dict(frame=index, lag_ms=lag[index], tracks=tracks))
+    return dict(fps=fps, width=first.shape[1], height=first.shape[0], frames=count,
+                processed=len(outputs), policy=policy, size=size, forecast_frames=5,
+                confidence=config.DETECTOR_CONFIDENCE,
+                weights_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(),
+                timeline=timeline)
 
 
 def schedule_frames(cost_ms, fps, policy="fifo"):
@@ -662,13 +751,15 @@ class ReplayAssociation:
         return visible
 
 
-def score_identities(labels, outputs, *, history_frames=8):
+def score_identities(labels, outputs, *, history_frames=8, origins=None):
     """Score one clip of (ID, x1, y1, x2, y2) labels against ReplayAssociation.
 
     Match all detections once in confidence order. A fragment is a return
     after a missed run while continuously annotated. Gaps include terminal
     losses. Five-frame endpoint errors use the labeled identity at the
     origin, regardless of which detections the tracker used for its fit.
+    If supplied, append to origins for every eligible opportunity, including
+    unprocessed frames. True displacement is for analysis after replay only.
     """
     from model import bbox_center, compute_iou
 
@@ -709,8 +800,6 @@ def score_identities(labels, outputs, *, history_frames=8):
 
         matched += len(assigned)
         for key in boxes:
-            valid = all(key in truth.get(t, {}) for t in range(index-history_frames, index+6))
-            eligible += int(valid)
             if key not in assigned:
                 if key in last and last[key][0] == index-1:
                     gaps += 1
@@ -725,9 +814,21 @@ def score_identities(labels, outputs, *, history_frames=8):
                     fragments += 1
                     recoveries += int(track == old)
             last[key] = (index, track)
-            if valid and "forecast" in bird:
-                target = bbox_center(truth[index+5][key])
-                errors.append(math.dist(bird["forecast"], target))
+        for key, box in boxes.items():
+            if not all(key in truth.get(t, {}) for t in range(index-history_frames, index+6)):
+                continue
+            eligible += 1
+            bird = assigned.get(key, {})
+            target = bbox_center(truth[index+5][key])
+            error = None
+            if "forecast" in bird:
+                error = math.dist(bird["forecast"], target)
+                errors.append(error)
+            if origins is not None:
+                origins.append(dict(frame=index, identity=key, side=max(box[2:]),
+                                    displacement=math.dist(bbox_center(box), target),
+                                    error=error, stationary_error=None if error is None else
+                                    math.dist(bbox_center(bird["bbox"]), target)))
     return dict(matched=matched, transitions=transitions, switches=switches,
                 gaps=gaps, fragments=fragments, post_gap_matches=fragments,
                 same_id_recoveries=recoveries, eligible=eligible, supported=len(errors),
@@ -1373,6 +1474,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, nargs="?")
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--paced", type=Path, help="clocked replay of a local constant-FPS video")
     mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
     mode.add_argument("--review", type=Path, help="CSV manifest of reviewed telemetry clips")
     mode.add_argument("--association-synthetic", action="store_true", help="stress two known synthetic identities")
@@ -1380,8 +1482,11 @@ if __name__ == "__main__":
     mode.add_argument("--synthetic", action="store_true", help="compare warning delays on simulated flights")
     mode.add_argument("--quiet", action="store_true", help="reviewed clip with no projected entry")
     mode.add_argument("--entry", type=float, help="first projected crossing, in seconds")
+    parser.add_argument("--policy", choices=("fifo", "alternate", "latest"), help="paced frame selection")
+    parser.add_argument("--size", type=int, choices=(320, 512, 640, 832), help="paced input size")
+    parser.add_argument("--frames", type=int, help="paced frame limit (default 125)")
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
-    parser.add_argument("--weights", type=Path, help="local .pt for paired --crops video replay")
+    parser.add_argument("--weights", type=Path, help="trusted local .pt detector for --crops or --paced")
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
     parser.add_argument("--sweep", action="store_true", help="compare compact crop sizes with one-class weights")
     parser.add_argument("--confidence", type=float, help="offline replay threshold for both full frame and crops")
@@ -1391,6 +1496,22 @@ if __name__ == "__main__":
     parser.add_argument("--required-lead", type=float, help="preregistered lead target for --review")
     parser.add_argument("--tracking", action="store_true", help="add detector-only track association comparison to --temporal")
     args = parser.parse_args()
+    if args.paced:
+        if (not args.weights or args.log or args.track is not None or args.required_lead is not None
+                or args.stride is not None or args.confidence is not None or args.gaps or args.temporal
+                or args.trajectory or args.sweep or args.tracking):
+            parser.error("--paced needs --weights and accepts only --policy, --size and --frames")
+        import contextlib
+        import sys
+        import cv2
+        cv2.setNumThreads(1)
+        with contextlib.redirect_stdout(sys.stderr):
+            result = paced_video(args.paced, args.weights, policy=args.policy or "latest",
+                                 size=args.size or 832, frames=125 if args.frames is None else args.frames)
+        print(json.dumps(result, allow_nan=False))
+        raise SystemExit
+    if args.policy or args.size or args.frames is not None:
+        parser.error("--policy, --size and --frames require --paced")
     if args.tracking and not args.temporal:
         parser.error("--tracking needs --temporal")
     if args.review:

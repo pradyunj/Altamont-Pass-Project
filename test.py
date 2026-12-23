@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
-                      schedule_frames, projected_hits, score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
+                      paced_replay, paced_video, schedule_frames, projected_hits, score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
                       trajectory_intervals, paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
@@ -427,6 +427,119 @@ class CropTests(unittest.TestCase):
         with patch("model.find_birds", side_effect=[[full], [crop]]):
             birds = motion_roi_birds(None, False, source, self.mask, self.mask)
         self.assertEqual(birds, [dict(full, conf=.9)])
+
+
+class PacedReplayTests(unittest.TestCase):
+    def run_clock(self, policy, costs, grab_ms=0, retrieve_ms=0):
+        now = 0.
+        events = []
+        cap = Mock()
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def grab():
+            events.append(now)
+            advance(grab_ms/1000)
+            return True
+
+        def retrieve():
+            advance(retrieve_ms/1000)
+            return True, len(events)-1
+
+        def process(image, index):
+            self.assertEqual(index, image)
+            advance(costs[index]/1000)
+            return image
+
+        cap.grab.side_effect = grab
+        cap.retrieve.side_effect = retrieve
+        outputs, lag = paced_replay(cap, len(costs), 25, policy, process, clock=lambda: now, wait=advance)
+        self.assertEqual(len(costs), cap.grab.call_count)
+        self.assertEqual(len(outputs), cap.retrieve.call_count)
+        self.assertTrue(all(t >= i/25 for i, t in enumerate(events)))
+        return list(outputs), list(lag.values())
+
+    def test_latest_includes_skip_decode_and_drains_last_arrival(self):
+        frames, times = self.run_clock("latest", [105, 20, 20, 20, 20], 6, 3)
+        self.assertEqual(frames, [0, 3, 4])
+        np.testing.assert_allclose(times, [114, 35, 29])
+
+    def test_decisions_never_use_future_costs(self):
+        for policy in ("fifo", "alternate", "latest"):
+            a, _ = self.run_clock(policy, [45, 56, 23, 20, 18])
+            b, _ = self.run_clock(policy, [45, 56, 23, 240, 900])
+            self.assertEqual([i for i in a if i <= 3], [i for i in b if i <= 3])
+
+    def test_fifo_and_alternate_keep_fixed_indices(self):
+        frames, times = self.run_clock("fifo", [100, 20, 20], 2, 1)
+        self.assertEqual(frames, [0, 1, 2])
+        np.testing.assert_allclose(times, [103, 86, 69])
+        frames, times = self.run_clock("alternate", [100, 10, 20], 2, 1)
+        self.assertEqual(frames, [0, 2])
+        np.testing.assert_allclose(times, [103, 48])
+
+    def test_local_video_exports_actual_offsets_and_expired_forecasts(self):
+        import json
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import cv2
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"bird.avi"
+            weights = Path(tmp)/"bird.pt"
+            weights.write_bytes(b"test")
+            path.touch()
+            cap = Mock()
+            image = np.zeros((100, 200, 3), np.uint8)
+            cap.get.side_effect = lambda key: 25 if key == cv2.CAP_PROP_FPS else 6
+            cap.read.return_value = True, image
+            detector = Mock(names={0: "bird"})
+            bird = dict(bbox=(np.int64(20), 30, 10, 10), conf=.9)
+            def play(source, count, fps, policy, process):
+                self.assertEqual((count, fps, policy), (6, 25, "latest"))
+                return {i: process(image, i) for i in range(6)}, {i: 50*i for i in range(6)}
+            with patch.dict(sys.modules, torch=Mock()), patch("cv2.VideoCapture", return_value=cap), \
+                    patch("model.load_model", return_value=(detector, False)), \
+                    patch("model.find_birds", return_value=[bird]), patch("research.paced_replay", play):
+                result = paced_video(path, weights)
+            timeline = json.loads(json.dumps(result))["timeline"]
+            self.assertEqual(result["processed"], 6)
+            self.assertNotIn("forecast_xy", timeline[3]["tracks"][0])
+            self.assertEqual(timeline[5]["tracks"][0]["remaining_ms"], -50.)
+            np.testing.assert_allclose(timeline[5]["tracks"][0]["forecast_xy"], (25., 35.))
+            self.assertEqual(cap.release.call_count, 2)
+
+    def test_paced_mode_rejects_nonlocal_sources_before_loading(self):
+        from pathlib import Path
+        with patch("model.load_model") as load:
+            with self.assertRaises(ValueError):
+                paced_video(Path("webcam"), Path("unused.pt"))
+            load.assert_not_called()
+
+    def test_incomplete_video_and_invalid_inputs(self):
+        cap = Mock()
+        cap.grab.return_value = False
+        for n, fps, policy in ((0, 25, "fifo"), (1, 0, "fifo"), (1, 25, "bad"), (1, 25, "latest")):
+            with self.assertRaises(ValueError):
+                paced_replay(cap, n, fps, policy, Mock())
+        cap.grab.return_value = True
+        cap.retrieve.return_value = False, None
+        with self.assertRaises(ValueError):
+            paced_replay(cap, 1, 25, "fifo", Mock())
+
+    def test_origins_keep_unprocessed_frames_and_stationary_baseline(self):
+        labels = {i: [("A", 4*i, 0, 4*i+10, 10)] for i in range(15)}
+        bird = dict(track_id=1, bbox=(32, 0, 10, 10), conf=.9, forecast=(57, 5))
+        rows = []
+        result = score_identities(labels, {8: [bird]}, origins=rows)
+        self.assertEqual((result["eligible"], result["supported"]), (2, 1))
+        self.assertEqual(rows[0], dict(frame=8, identity="A", side=10, displacement=20,
+                                       error=0., stationary_error=20.))
+        self.assertIsNone(rows[1]["error"])
+        self.assertIsNone(rows[1]["stationary_error"])
 
 
 class SchedulingTests(unittest.TestCase):

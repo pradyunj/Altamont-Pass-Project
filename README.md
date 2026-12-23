@@ -28,6 +28,29 @@ python main.py your_video.mp4 --pick-turbine
 - **R** — clear heatmap
 - **Q** — quit
 
+## Measure forecast timing on a local video
+
+Use a trusted single-class bird detector and a constant-frame-rate file.
+This offline mode has no camera, serial or turbine connection.
+
+```bash
+mkdir -p output
+python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy latest --size 640 --frames 125 > output/replay.json
+```
+
+- `latest` processes the newest frame due when the worker becomes available.
+  `alternate` keeps every second frame and `fifo` processes every frame.
+- `timeline` contains processed frame numbers (starting at zero), completion
+  lag in milliseconds and track IDs. A missing frame was skipped. An empty
+  track list means the detector returned no birds on that processed frame.
+- Each `xywh` uses the original video's pixel coordinates. When five recent
+  observations support a fit, `forecast_xy` predicts the center five frame
+  periods ahead. A nonpositive `remaining_ms` means the prediction arrived
+  too late. A timely result can still be inaccurate.
+- Lag includes waiting in the queue, decode, detection, box merging, tracking
+  and forecasting. Loading, warmup, display and writing the file are excluded.
+  Predictions are in the image plane. They cannot establish physical distance.
+
 ## Files
 
 - `main.py` — starts the app, reads video/demo frames, and saves CSV logs
@@ -35,7 +58,8 @@ python main.py your_video.mp4 --pick-turbine
 - `backend.py` — tracks bird paths, predicts time to the blades, and simulates blade slowdown
 - `model.py` — runs YOLO bird detection, species classification, and motion filtering
 - `config.py` — settings like frame size, thresholds, and turbine coordinates
-- `test.py` — checks that zoomed views cover separate moving objects without counting a bird twice
+- `research.py` — offline replays, forecast experiments and warning evaluation
+- `test.py` — regression checks for detection, tracking, forecasts, timing and warnings
 
 ## Notes
 
