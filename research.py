@@ -284,6 +284,97 @@ def projected_hits(paths, center, radius):
     return ((closest*closest).sum(axis=2) <= radius**2).any(axis=1)
 
 
+def first_projected_entry(path, center, radius):
+    """First contact in fractional frame periods, or infinity for a miss."""
+    import numpy as np
+
+    points = np.asarray(path, dtype=float)
+    hub = np.asarray(center, dtype=float)
+    if not projected_hits(points[None], hub, radius)[0]:
+        return math.inf
+    offsets = points-hub
+    for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        c = start@start-radius*radius
+        if c <= 0:
+            return float(i)
+        step = end-start
+        a = step@step
+        b = start@step
+        if a == 0 or b >= 0:
+            continue
+        # Check the finite segment before clamping roundoff at a tangent.
+        nearest = start+min(1., -b/a)*step
+        if nearest@nearest <= radius*radius:
+            # Equivalent to the smaller quadratic root without cancellation.
+            return i+min(1., float(c/(-b+math.sqrt(max(0., b*b-a*c)))))
+    return math.inf
+
+
+def _linear_fit(times, points):
+    """Position at time zero and slope, using actual observation times."""
+    centered = times-times.mean()
+    velocity = centered@points/(centered@centered)
+    return points.mean(axis=0)-times.mean()*velocity, velocity
+
+
+def forecast_window(history, fps):
+    """Fit the replay's five observations, including irregular time steps.
+
+    Return the fitted origin and next five positions in native pixels plus
+    a causal scale proxy. Its multiplier must be calibrated separately.
+    """
+    import numpy as np
+
+    if len(history) != 5 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Expected five observations and positive FPS")
+    times = np.asarray([t for t, _ in history], dtype=float)
+    points = np.asarray([p for _, p in history], dtype=float)
+    if (times.shape != (5,) or points.shape != (5, 2) or not np.isfinite(points).all()
+            or not np.isfinite(times).all() or np.any(np.diff(times) <= 0)):
+        raise ValueError("Expected finite centers at increasing times in seconds")
+    times = times-times[-1]
+    fit, velocity = _linear_fit(times, points)
+    path = fit+np.arange(6)[:, None]/fps*velocity
+    residuals = points-(fit+times[:, None]*velocity)
+    rms_squared = np.mean((residuals**2).sum(axis=1))
+    travel = np.linalg.norm(path[-1]-path[0])
+    return path, math.sqrt(4**2+rms_squared+(.25*travel)**2)
+
+
+class ResidualPaths:
+    """Empirical trajectory errors from disjoint calibration groups.
+
+    Supply signed (truth minus fit) residual paths divided by each
+    forecast's own positive scale. Keep whole paths together. Each group
+    gets equal mass even if a long video contributes more observations.
+    """
+
+    def __init__(self, calibration, *, held_out, coverage=.90):
+        import numpy as np
+
+        if not calibration or held_out in calibration or not 0 < coverage < 1:
+            raise ValueError("Expected disjoint groups and coverage between zero and one")
+        chunks = [np.asarray(v, dtype=float) for v in calibration.values()]
+        if any(x.ndim != 3 or len(x) == 0 or x.shape[1:] != (6, 2)
+               or not np.isfinite(x).all() for x in chunks):
+            raise ValueError("Each group needs finite six-position residual paths")
+        maxima = sorted(float(np.linalg.norm(x, axis=2).max()) for x in chunks)
+        rank = math.ceil((len(chunks)+1)*coverage)
+        self.multiplier = maxima[rank-1] if rank <= len(chunks) else None
+        self.errors = np.concatenate(chunks)
+        self.weights = np.concatenate([np.full(len(x), 1/(len(x)*len(chunks))) for x in chunks])
+
+    def probability(self, path, scale, center, radius):
+        """Estimate projected disk intersection, including initial occupancy."""
+        import numpy as np
+
+        path = np.asarray(path, dtype=float)
+        if path.shape != (6, 2) or not math.isfinite(scale) or scale <= 0:
+            raise ValueError("Expected six predicted positions and a positive scale")
+        hits = projected_hits(path+scale*self.errors, center, radius)
+        return float(np.clip(self.weights@hits, 0., 1.))
+
+
 def synthetic_entry(seed=415):
     """One forecast per independent synthetic track. Never issues a command."""
     import numpy as np
@@ -764,9 +855,7 @@ class ReplayAssociation:
             if len(track.history) == 5 and now-track.history[0][0] <= self.max_span_frames/fps+1e-9:
                 times = np.array([t for t, _ in track.history])-now
                 points = np.array([point for _, point in track.history])
-                centered = times-times.mean()
-                velocity = centered @ points/(centered @ centered)
-                fit = points.mean(axis=0)-times.mean()*velocity
+                fit, velocity = _linear_fit(times, points)
                 displacement = np.linalg.norm(velocity) * (times[-1]-times[0])
                 if not still and (self.mode != "guarded" or displacement >= 6):
                     output["forecast"] = fit+5/fps*velocity

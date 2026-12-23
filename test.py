@@ -6,6 +6,7 @@ import numpy as np
 
 from research import (ASSOCIATION_MODES, ReplayAssociation, score_association, Confirmation, annotations, compare_crops, covered, crop_predictions,
                       paced_replay, paced_video, schedule_frames, projected_hits, score_identities, grid_windows, match_boxes, unmatched_labels, score, single_window,
+                      first_projected_entry, forecast_window, ResidualPaths,
                       trajectory_intervals, paired_clip_gain, single_bird_runs, forecast_errors, review_batch,
                       extrapolate_recent, apparent_shift, observation_windows, matched_singleton, observed_forecasts)
 from model import find_birds, motion_roi_birds, motion_windows
@@ -627,6 +628,58 @@ class SchedulingTests(unittest.TestCase):
 
 
 class ProjectedEntryTests(unittest.TestCase):
+    def test_first_touch_interpolates_crossings_and_tangencies(self):
+        self.assertEqual(first_projected_entry([(0, 0), (2, 0)], (0, 0), 1), 0.)
+        self.assertEqual(first_projected_entry([(-2, 0), (-2, 0), (2, 0)], (0, 0), 1), 1.25)
+        self.assertEqual(first_projected_entry([(-3, 1), (3, 1)], (0, 0), 1), .5)
+        self.assertEqual(first_projected_entry([(-3, 0), (-1, 0)], (0, 0), 1), 1.)
+        self.assertTrue(np.isinf(first_projected_entry([(3, 3), (4, 4)], (0, 0), 1)))
+
+    def test_first_entry_interpolated_contact_is_on_boundary(self):
+        paths = np.random.default_rng(415).normal(size=(200, 6, 2))
+        hits = projected_hits(paths, (.1, -.3), .5)
+        for path, hit in zip(paths, hits):
+            t = first_projected_entry(path, (.1, -.3), .5)
+            self.assertEqual(np.isfinite(t), hit)
+            if hit and t > 0:
+                j = min(4, int(t))
+                p = path[j]+(t-j)*(path[j+1]-path[j])
+                self.assertAlmostEqual(np.linalg.norm(p-(.1, -.3)), .5)
+
+    def test_causal_scale_and_forecast_use_original_frame_times(self):
+        tracker = ReplayAssociation("hybrid")
+        for i in (0, 1, 4, 5, 7):
+            bird = tracker.update([dict(bbox=(3*i, 4*i, 20, 20), conf=.8)], i, 25)[0]
+        history = tracker.tracks[1].history
+        path, scale = forecast_window(history, 25)
+        np.testing.assert_allclose(path[0], (31, 38))
+        np.testing.assert_allclose(path[5], bird["forecast"])
+        self.assertAlmostEqual(scale, np.hypot(4, 25/4))
+        with self.assertRaises(ValueError):
+            forecast_window(list(reversed(history)), 25)
+        with self.assertRaises(ValueError):
+            forecast_window([(0, (0, 0))]*5, 25)
+
+    def test_equal_group_weight_and_finite_sample_limit(self):
+        fit = np.zeros((6, 2))
+        groups = {"many": [fit]*19, "one": [fit+10]}
+        model = ResidualPaths(groups, held_out="new")
+        self.assertAlmostEqual(model.probability(fit, 1, (0, 0), 2), .5)
+        self.assertIsNone(model.multiplier)
+        with self.assertRaises(ValueError):
+            ResidualPaths(groups, held_out="one")
+        with self.assertRaises(ValueError):
+            ResidualPaths({"a": []}, held_out="new")
+        with self.assertRaises(ValueError):
+            model.probability(fit, 0, (0, 0), 2)
+
+    def test_group_maximum_uses_intermediate_positions(self):
+        data = {i: np.zeros((2, 6, 2)) for i in range(9)}
+        data[5][1, 2] = (6, 8)
+        model = ResidualPaths(data, held_out="new")
+        self.assertEqual(model.multiplier, 10)
+        self.assertAlmostEqual(model.probability(np.zeros((6, 2)), 2, (6, 8), .1), 1/18)
+
     def test_intersection_between_frames_tangency_and_stops(self):
         paths = [[(-2, y), (2, y)] for y in (0, 1, 1.1)]
         paths += [[(2, 0), (2, 0)], [(0, 0), (0, 0)], [(2, 0), (3, 0)]]
