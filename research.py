@@ -40,7 +40,7 @@ def paced_replay(cap, count, fps, policy, process, *, clock=time.perf_counter, w
     return outputs, lag_ms
 
 
-def paced_video(video, weights, *, policy="latest", size=832, frames=125):
+def paced_video(video, weights, *, policy="latest", size=832, frames=125, association="hybrid"):
     """Headless local replay. Emit native coordinates and actual delivery lag."""
     import hashlib
     import cv2
@@ -53,12 +53,14 @@ def paced_video(video, weights, *, policy="latest", size=832, frames=125):
         raise ValueError("Use trusted local .pt weights")
     if type(frames) is not int or frames < 1 or size not in (320, 512, 640, 832):
         raise ValueError("Expected a positive frame limit and supported detector size")
+    if association not in ("hybrid", "overlap"):
+        raise ValueError("Expected hybrid or overlap association")
     import torch
     model, coco = load_model(str(weights.resolve()))
     if coco or model.names != {0: "bird"}:
         raise ValueError("Paced replay needs a single-class bird detector")
     model.add_callback("on_predict_start", lambda _: torch.set_num_threads(3))
-    tracker = ReplayAssociation("hybrid")
+    tracker = ReplayAssociation(association)
 
     def process(image, index):
         birds = find_birds(model, False, image, pilot_size=size)
@@ -92,7 +94,7 @@ def paced_video(video, weights, *, policy="latest", size=832, frames=125):
         timeline.append(dict(frame=index, lag_ms=lag[index], tracks=tracks))
     return dict(fps=fps, width=first.shape[1], height=first.shape[0], frames=count,
                 processed=len(outputs), policy=policy, size=size, forecast_frames=5,
-                confidence=config.DETECTOR_CONFIDENCE,
+                confidence=config.DETECTOR_CONFIDENCE, association=association,
                 weights_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(),
                 timeline=timeline)
 
@@ -640,7 +642,7 @@ class Confirmation:
 
 
 
-ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded", "dwell", "cluster")
+ASSOCIATION_MODES = ("base", "adaptive", "hybrid", "guarded", "dwell", "cluster", "overlap")
 
 
 class ReplayAssociation:
@@ -661,7 +663,7 @@ class ReplayAssociation:
         self.dwell = {}
 
     def update(self, birds, index, fps):
-        from model import Track, bbox_center
+        from model import Track, bbox_center, compute_iou
         from scipy.optimize import linear_sum_assignment
         import config
         import numpy as np
@@ -692,7 +694,7 @@ class ReplayAssociation:
         matches = {}
         if previous and birds:
             costs = [[cost(track, bird) for bird in birds] for track in previous]
-            if self.mode in ("hybrid", "guarded", "dwell", "cluster"):
+            if self.mode in ("hybrid", "guarded", "dwell", "cluster", "overlap"):
                 # Prefer the longer velocity history only for competing matches.
                 valid = np.array(costs) < 1e9
                 competing = (valid.sum(axis=0) > 1) | (valid.sum(axis=1)[:, None] > 1)
@@ -706,6 +708,27 @@ class ReplayAssociation:
                         costs[i][j] += 1
             rows, cols = linear_sum_assignment(costs)
             matches = {j: previous[i] for i, j in zip(rows, cols) if costs[i][j] < 1e9}
+            if self.mode == "overlap":
+                # A close bird's box can shift with wing pose beyond the
+                # center gate. Only recover recent, unambiguous overlaps.
+                shared = np.zeros((len(previous), len(birds)), dtype=bool)
+                for i, track in enumerate(previous):
+                    if now-track.history[-1][0] > 2/fps+1e-9:
+                        continue
+                    for j, bird in enumerate(birds):
+                        shared[i, j] = compute_iou(track.target["bbox"], bird["bbox"]) >= .5
+                used = set(matches.values())
+                for i, j in zip(*np.where(shared)):
+                    track = previous[i]
+                    if track in used or shared[i].sum() != 1 or shared[:, j].sum() != 1:
+                        continue
+                    # A lone, stale box should not steal a continuous large track.
+                    current = matches.get(j)
+                    if current and (len(current.history) > 1 or len(track.history) < 2
+                                    or now-current.history[-1][0] <= 2/fps+1e-9):
+                        continue
+                    if min(max(track.target["bbox"][2:]), max(birds[j]["bbox"][2:])) >= 96:
+                        matches[j] = track
         visible = []
         for j, bird in enumerate(birds):
             track = matches.get(j)
@@ -1486,6 +1509,7 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, choices=(320, 512, 640, 832), help="paced input size")
     parser.add_argument("--frames", type=int, help="paced frame limit (default 125)")
     parser.add_argument("--render", type=Path, help="save a new MP4 after timed replay")
+    parser.add_argument("--association", choices=("hybrid", "overlap"), help="paced tracking mode")
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
     parser.add_argument("--weights", type=Path, help="trusted local .pt detector for --crops or --paced")
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
@@ -1501,7 +1525,7 @@ if __name__ == "__main__":
         if (not args.weights or args.log or args.track is not None or args.required_lead is not None
                 or args.stride is not None or args.confidence is not None or args.gaps or args.temporal
                 or args.trajectory or args.sweep or args.tracking):
-            parser.error("--paced needs --weights and accepts only --policy, --size, --frames and --render")
+            parser.error("--paced needs --weights and accepts --policy, --size, --frames, --association and --render")
         if args.render and (args.render.suffix.lower() != ".mp4" or args.render.exists()
                             or not args.render.parent.is_dir()):
             parser.error("--render needs a new .mp4 path in an existing directory")
@@ -1511,14 +1535,15 @@ if __name__ == "__main__":
         cv2.setNumThreads(1)
         with contextlib.redirect_stdout(sys.stderr):
             result = paced_video(args.paced, args.weights, policy=args.policy or "latest",
-                                 size=args.size or 832, frames=125 if args.frames is None else args.frames)
+                                 size=args.size or 832, frames=125 if args.frames is None else args.frames,
+                                 association=args.association or "hybrid")
         print(json.dumps(result, allow_nan=False), flush=True)
         if args.render:
             from frontend import render_paced
             render_paced(args.paced, result, args.render)
         raise SystemExit
-    if args.policy or args.size or args.frames is not None or args.render:
-        parser.error("--policy, --size, --frames and --render require --paced")
+    if args.policy or args.size or args.frames is not None or args.render or args.association:
+        parser.error("--policy, --size, --frames, --association and --render require --paced")
     if args.tracking and not args.temporal:
         parser.error("--tracking needs --temporal")
     if args.review:

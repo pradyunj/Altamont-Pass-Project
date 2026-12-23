@@ -126,6 +126,35 @@ class AssociationTests(unittest.TestCase):
             self.assertEqual(tracker.update([self.bird(24)], 2, 25)[0]["track_id"], identity)
             self.assertNotEqual(tracker.update([self.bird(24)], 16, 25)[0]["track_id"], identity)
 
+    def test_overlap_recovers_large_close_bird_after_pose_change(self):
+        for mode, expected in (("hybrid", 2), ("overlap", 1)):
+            tracker = ReplayAssociation(mode)
+            tracker.update([self.bird(0, 300)], 0, 25)
+            self.assertEqual(tracker.update([self.bird(90, 300)], 1, 25)[0]["track_id"], expected)
+
+    def test_overlap_rejects_ambiguous_edges_and_old_observations(self):
+        for old, new, frame in [
+            ([0, 180], [90], 1), ([90], [0, 180], 1), ([0], [90], 3), ([0], [120], 1)
+        ]:
+            tracker = ReplayAssociation("overlap")
+            tracker.update([self.bird(x, 300) for x in old], 0, 25)
+            ids = [b["track_id"] for b in tracker.update([self.bird(x, 300) for x in new], frame, 25)]
+            self.assertTrue(all(k > len(old) for k in ids))
+            self.assertEqual(len(set(ids)), len(ids))
+
+    def test_recovered_track_beats_a_stale_single_detection(self):
+        tracker = ReplayAssociation("overlap")
+        tracker.update([self.bird(0, 300), self.bird(90, 300)], 0, 25)
+        for i in (1, 2):
+            tracker.update([self.bird(0, 300)], i, 25)
+        self.assertEqual(tracker.update([self.bird(90, 300)], 3, 25)[0]["track_id"], 1)
+
+    def test_large_overlap_still_respects_existing_matches(self):
+        tracker = ReplayAssociation("overlap")
+        tracker.update([self.bird(0, 300)], 0, 25)
+        birds = tracker.update([self.bird(90, 300), self.bird(2, 300)], 1, 25)
+        self.assertEqual([b["track_id"] for b in birds], [2, 1])
+
     def test_motion_guard_keeps_identity_but_skips_jitter(self):
         for step, expected in [(0, False), (1, False), (2, True)]:
             tracker = ReplayAssociation("guarded")

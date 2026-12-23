@@ -40,6 +40,10 @@ python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy
 
 - `latest` processes the newest frame due when the worker becomes available.
   `alternate` keeps every second frame and `fifo` processes every frame.
+- The default tracker is `--association hybrid`. For a close-up you can try
+  `--association overlap`. It recovers large overlapping boxes when wing
+  movement breaks the center-based match. This experimental option can
+  confuse two birds that pass close together. It does not identify species.
 - `timeline` contains processed frame numbers (starting at zero), completion
   lag in milliseconds and track IDs. A missing frame was skipped. An empty
   track list means the detector returned no birds on that processed frame.
