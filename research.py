@@ -1485,6 +1485,7 @@ if __name__ == "__main__":
     parser.add_argument("--policy", choices=("fifo", "alternate", "latest"), help="paced frame selection")
     parser.add_argument("--size", type=int, choices=(320, 512, 640, 832), help="paced input size")
     parser.add_argument("--frames", type=int, help="paced frame limit (default 125)")
+    parser.add_argument("--render", type=Path, help="save a new MP4 after timed replay")
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
     parser.add_argument("--weights", type=Path, help="trusted local .pt detector for --crops or --paced")
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")
@@ -1500,7 +1501,10 @@ if __name__ == "__main__":
         if (not args.weights or args.log or args.track is not None or args.required_lead is not None
                 or args.stride is not None or args.confidence is not None or args.gaps or args.temporal
                 or args.trajectory or args.sweep or args.tracking):
-            parser.error("--paced needs --weights and accepts only --policy, --size and --frames")
+            parser.error("--paced needs --weights and accepts only --policy, --size, --frames and --render")
+        if args.render and (args.render.suffix.lower() != ".mp4" or args.render.exists()
+                            or not args.render.parent.is_dir()):
+            parser.error("--render needs a new .mp4 path in an existing directory")
         import contextlib
         import sys
         import cv2
@@ -1508,10 +1512,13 @@ if __name__ == "__main__":
         with contextlib.redirect_stdout(sys.stderr):
             result = paced_video(args.paced, args.weights, policy=args.policy or "latest",
                                  size=args.size or 832, frames=125 if args.frames is None else args.frames)
-        print(json.dumps(result, allow_nan=False))
+        print(json.dumps(result, allow_nan=False), flush=True)
+        if args.render:
+            from frontend import render_paced
+            render_paced(args.paced, result, args.render)
         raise SystemExit
-    if args.policy or args.size or args.frames is not None:
-        parser.error("--policy, --size and --frames require --paced")
+    if args.policy or args.size or args.frames is not None or args.render:
+        parser.error("--policy, --size, --frames and --render require --paced")
     if args.tracking and not args.temporal:
         parser.error("--tracking needs --temporal")
     if args.review:

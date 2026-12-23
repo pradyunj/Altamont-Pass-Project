@@ -35,7 +35,7 @@ This offline mode has no camera, serial or turbine connection.
 
 ```bash
 mkdir -p output
-python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy latest --size 640 --frames 125 > output/replay.json
+python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy latest --size 512 --frames 125 --render output/flight.mp4 > output/replay.json
 ```
 
 - `latest` processes the newest frame due when the worker becomes available.
@@ -50,6 +50,12 @@ python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy
 - Lag includes waiting in the queue, decode, detection, box merging, tracking
   and forecasting. Loading, warmup, display and writing the file are excluded.
   Predictions are in the image plane. They cannot establish physical distance.
+- Optional `--render` saves a new silent MP4 after timing. Each video frame
+  shows only the latest result already delivered by that time. Cyan marks
+  the last measurement and gold the forecast five frames from its source.
+  The sidebar follows the highest-scoring detection. Time to target counts
+  down on the video clock. Results disappear at their deadline or when a
+  newer detection pass finds no birds. Use a fresh MP4 path on each run.
 
 ## Files
 

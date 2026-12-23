@@ -488,3 +488,133 @@ class Dashboard:
             cur_x += slot_w + 10
 
         return cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
+
+
+def delivered_results(result):
+    """Yield the latest completed observation at each original frame time.
+
+    Hide stale boxes when their forecast horizon expires, even if no newer
+    sample is available. An empty detection replaces the previous result.
+    """
+    pending = iter(result["timeline"])
+    row, following = None, next(pending, None)
+    for frame in range(result["frames"]):
+        while following is not None and following["lag_ms"] <= 1000*(frame-following["frame"])/result["fps"]:
+            row, following = following, next(pending, None)
+        if row is not None and frame-row["frame"] >= result["forecast_frames"]:
+            row = None
+        yield row
+
+
+def replay_panel(image, result, index, row, history):
+    """Compose a recorded view. All geometry is relative to the source image."""
+    dark, panel, line = "#0C141D", "#14212C", "#2D4051"
+    white, low, aqua, gold = "#EDF4F8", "#AEC1D0", "#70E9DC", "#FFCE70"
+    canvas = Image.new("RGB", (1600, 900), dark)
+    pen = ImageDraw.Draw(canvas)
+
+    def txt(x, y, label, size=19, color=white, style="regular", anchor="lm"):
+        pen.text((x, y), label, font=get_font(size, style), fill=color, anchor=anchor)
+
+    draw_bird_icon(pen, 64, 57, 63, aqua, 1)
+    txt(112, 52, "Altamont Pass", 35, white, "bold")
+    txt(390, 54, "Flight replay", 27, low)
+    txt(1568, 54, "OFFLINE   /   IMAGE PLANE", 19, aqua, "mono", "rm")
+
+    h, w = image.shape[:2]
+    scale = min(1216/w, 684/h)
+    width, height = round(w*scale), round(h*scale)
+    view = Image.fromarray(cv2.cvtColor(cv2.resize(image, (width, height)), cv2.COLOR_BGR2RGB))
+    ink = ImageDraw.Draw(view)
+    tracks = row["tracks"] if row else []
+    for track in tracks:
+        key = track["id"]
+        x, y, bw, bh = [v*scale for v in track["xywh"]]
+        cx, cy = x+bw/2, y+bh/2
+        trail = history.setdefault(key, deque(maxlen=24))
+        if not trail or trail[-1][0] != row["frame"]:
+            trail.append((row["frame"], (cx, cy)))
+        if len(trail) > 1:
+            points = [p for _, p in trail]
+            ink.line(points, dark, 5)
+            ink.line(points, aqua, 2)
+        length = max(4, min(28, bw/3, bh/3))
+        for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            u, v = x+dx*bw, y+dy*bh
+            corner = [(u+length*(1-2*dx), v), (u, v), (u, v+length*(1-2*dy))]
+            ink.line(corner, dark, 6)
+            ink.line(corner, aqua, 3)
+        if len(tracks) > 1:
+            ink.text((max(1, x), max(1, y-24)), f"#{key}", font=get_font(17, "mono"),
+                     fill=aqua, stroke_width=2, stroke_fill=dark, anchor="lt")
+        ink.ellipse((cx-5, cy-5, cx+5, cy+5), aqua, dark, 2)
+        if "forecast_xy" in track:
+            u, v = [z*scale for z in track["forecast_xy"]]
+            ink.line([(cx, cy), (u, v)], dark, 4)
+            ink.line([(cx, cy), (u, v)], gold, 2)
+            ink.ellipse((u-10, v-10, u+10, v+10), outline=dark, width=5)
+            ink.ellipse((u-9, v-9, u+9, v+9), outline=gold, width=3)
+    canvas.paste(view, (32+(1216-width)//2, 108+(684-height)//2))
+
+    pen.rounded_rectangle((1272, 108, 1568, 792), 16, fill=panel)
+    txt(1298, 151, "TRACKER", 18, aqua, "mono")
+    focus = max(tracks, key=lambda t: t["confidence"], default=None)
+    txt(1298, 205, f'Bird  #{focus["id"]}' if focus else "No active track", 30, white, "bold")
+    txt(1298, 247, f'{len(tracks)} in view' if row else "Awaiting fresh result", 18, low)
+    pen.line((1298, 283, 1542, 283), line, 2)
+    lead = None
+    if focus and "forecast_xy" in focus:
+        lead = 1000*(row["frame"]+result["forecast_frames"]-index)/result["fps"]
+    fields = [
+        ("Detector score", f'{focus["confidence"]:.2f}' if focus else "—"),
+        ("Source frame", str(row["frame"]) if row else "—"),
+        ("Processing lag", f'{row["lag_ms"]:.1f} ms' if row else "—"),
+        ("Time to target frame", f"{lead:.0f} ms" if lead is not None else "—"),
+    ]
+    for n, (label, value) in enumerate(fields):
+        txt(1298, 326+103*n, label, 18, low)
+        txt(1298, 368+103*n, value, 29, gold if n == 3 else white, "mono")
+    pen.line((1298, 710, 1542, 710), line, 2)
+    txt(1298, 751, f'{result["policy"].upper()}  /  {result["size"]} PX', 18, low, "mono")
+    pen.rectangle((32, 816, 1568, 820), line)
+    pen.rectangle((32, 816, 32+1536*(index+1)/result["frames"], 820), aqua)
+    txt(32, 858, f'{index/result["fps"]:05.2f} s   /   {result["frames"]/result["fps"]:05.2f} s', 19, white, "mono")
+    txt(407, 858, "Last measured center", 20, aqua)
+    txt(692, 858, f'Projected center  +{result["forecast_frames"]} frames', 20, gold)
+    txt(1568, 858, f'FRAME  {index:04d}', 19, low, "mono", "rm")
+    return cv2.cvtColor(np.asarray(canvas), cv2.COLOR_RGB2BGR)
+
+
+def render_paced(video, result, destination):
+    """Write a silent, constant-rate replay after timing. Never replace a file."""
+    import os
+    from tempfile import TemporaryDirectory
+
+    if destination.suffix.lower() != ".mp4" or destination.exists():
+        raise ValueError("Choose a new .mp4 file")
+    with TemporaryDirectory(dir=destination.parent) as folder:
+        temp = os.path.join(folder, "replay.mp4")
+        writer = cv2.VideoWriter()
+        cap = cv2.VideoCapture(str(video.resolve()))
+        try:
+            for codec in ("avc1", "mp4v"):
+                if writer.open(temp, cv2.VideoWriter_fourcc(*codec), result["fps"], (1600, 900)):
+                    break
+            else:
+                raise OSError("No MP4 encoder available")
+            history = {}
+            for index, row in enumerate(delivered_results(result)):
+                ok, image = cap.read()
+                if not ok or image.shape[:2] != (result["height"], result["width"]):
+                    raise ValueError(f"Unexpected source frame {index}")
+                writer.write(replay_panel(image, result, index, row, history))
+        finally:
+            cap.release()
+            writer.release()
+        check = cv2.VideoCapture(temp)
+        try:
+            if int(check.get(cv2.CAP_PROP_FRAME_COUNT)) != result["frames"] or not check.read()[0]:
+                raise OSError("Incomplete MP4 export")
+        finally:
+            check.release()
+        os.link(temp, destination)

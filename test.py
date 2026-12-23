@@ -430,6 +430,45 @@ class CropTests(unittest.TestCase):
 
 
 class PacedReplayTests(unittest.TestCase):
+    def test_display_uses_delivery_time_and_expires_old_boxes(self):
+        from frontend import delivered_results
+        sample = dict(frame=0, lag_ms=40, tracks=[{"id": 1}])
+        empty = dict(frame=2, lag_ms=41, tracks=[])
+        late = dict(frame=6, lag_ms=200, tracks=[{"id": 2}])
+        replay = dict(timeline=[sample, empty, late], frames=12, fps=25, forecast_frames=5)
+        rows = list(delivered_results(replay))
+        self.assertEqual(rows, [None]+[sample]*3+[empty]*3+[None]*5)
+
+    def test_display_uses_newest_completed_frame_only(self):
+        from frontend import delivered_results
+        a, b = dict(frame=0, lag_ms=42), dict(frame=1, lag_ms=35)
+        replay = dict(timeline=[a, b], frames=4, fps=25, forecast_frames=5)
+        self.assertEqual(list(delivered_results(replay)), [None, None, b, b])
+
+    def test_replay_panel_keeps_one_point_per_observation(self):
+        from frontend import replay_panel
+        track = dict(id=3, xywh=[0, 5, 45, 32], confidence=.86, forecast_xy=[-14, 30])
+        row = dict(frame=0, lag_ms=40, tracks=[track])
+        replay = dict(fps=25, frames=7, forecast_frames=5, size=640, policy="latest")
+        image = np.zeros((96, 80, 3), np.uint8)
+        history = {}
+        for i, visible in enumerate([None, row, row]):
+            panel = replay_panel(image, replay, i, visible, history)
+            self.assertEqual(panel.shape, (900, 1600, 3))
+        self.assertEqual(len(history[3]), 1)
+        self.assertFalse(image.any())
+
+    def test_render_will_not_replace_existing_video(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from frontend import render_paced
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"source.mp4"
+            path.write_bytes(b"unchanged")
+            with self.assertRaises(ValueError):
+                render_paced(path, {}, path)
+            self.assertEqual(path.read_bytes(), b"unchanged")
+
     def run_clock(self, policy, costs, grab_ms=0, retrieve_ms=0):
         now = 0.
         events = []
