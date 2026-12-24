@@ -739,6 +739,28 @@ class WarningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 review_batch(manifest, 5)
 
+    def test_exact_start_included_entry_excluded(self):
+        rows = self.rows("", "1", "1")
+        rows[1]["time_s"], rows[2]["time_s"] = .1, 15.1
+        self.assertEqual(score(rows, 15.1, 1)["lead_seconds"], 15)
+        rows[1]["time_s"] = .099999
+        self.assertTrue(score(rows, 15.1, 1)["missed"])
+
+    def test_decimal_lead_threshold_for_both_clocks(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            manifest = folder / "review.csv"
+            manifest.write_text("clip,site_day,log,kind,end_s,entry_s,track_id\n"
+                                "a,station,run.csv,entry,16,15.2,1\n")
+            for t, required, expected in ((15.1, .1, 1), (15.100001, .1, 0), (15.2, 1e-10, 0)):
+                (folder / "run.csv").write_text("frame,time_s,curtailing,threat_ids,process_ms\n"
+                                                f"1,0,0,,0\n2,{t},1,1,0\n3,16,0,,0\n")
+                result = review_batch(manifest, required)["pooled"]
+                self.assertEqual((result["on_time"], result["serial_on_time"]), (expected, expected))
+
     def test_serial_lead_accounts_for_backlog_and_idle_time(self):
         rows = self.rows("", "", "1", "", "")
         self.assertIsNone(score(rows, 4, 1)["serial_lead_s"])

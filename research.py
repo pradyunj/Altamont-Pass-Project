@@ -131,6 +131,12 @@ def schedule_frames(cost_ms, fps, policy="fifo"):
     return result
 
 
+def _meets_lead(seconds, minimum):
+    """Compare positive leads with an absolute tolerance for timestamp subtraction."""
+    return seconds > 0 and (seconds >= minimum or
+                            math.isclose(seconds, minimum, rel_tol=0, abs_tol=1e-9))
+
+
 def score(rows, entry=None, track=None):
     """Use video time, not wall time. Track must be verified for this run."""
     if entry is None and track is not None:
@@ -173,7 +179,7 @@ def score(rows, entry=None, track=None):
         ids = {int(i) for i in row["threat_ids"].split(";") if i}
         if ids and not on:
             raise ValueError("Threats must trigger the simulated slowdown")
-        if entry is not None and entry - TTC_CRITICAL_S <= t < entry:
+        if entry is not None and t < entry and _meets_lead(TTC_CRITICAL_S, entry-t):
             if first is None and track in ids:
                 first = t
                 delivered = ready if timed else None
@@ -236,7 +242,7 @@ def review_batch(manifest, required_lead):
                 else:
                     lead = result["lead_seconds"]
                     totals["leads"].append(lead)
-                    totals["late"] += int(lead < required_lead)
+                    totals["late"] += int(not _meets_lead(lead, required_lead))
             else:
                 raise ValueError("Expected quiet or entry")
     if not groups:
@@ -252,7 +258,7 @@ def review_batch(manifest, required_lead):
         leads = [lead for v in values for lead in v["leads"]]
         serial = [lead for v in values for lead in v["serial"]]
         return dict(serial_timed_encounters=len(serial),
-                    serial_on_time=(sum(t >= required_lead or math.isclose(t, required_lead) for t in serial)
+                    serial_on_time=(sum(_meets_lead(t, required_lead) for t in serial)
                                     if entries and len(serial) == entries else None),
                     quiet_hours=quiet/3600, false_starts=starts,
                     false_starts_per_hour=3600*starts/quiet if quiet else None,
