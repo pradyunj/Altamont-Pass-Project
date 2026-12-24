@@ -418,6 +418,50 @@ class GridTests(unittest.TestCase):
             self.assertTrue(0 <= result['gain_95pct_pp'][0] <= result['gain_pp'])
 
 
+class DisplayGeometryTests(unittest.TestCase):
+    def test_fitted_image_bounds_and_native_fast_path(self):
+        from backend import resize_frame
+        from model import analysis_rect
+
+        for height, width, rect in [(480, 640, (160, 0, 960, 720)),
+                                    (600, 1600, (0, 120, 1280, 480)),
+                                    (720, 1280, (0, 0, 1280, 720))]:
+            image = np.full((height, width, 3), 123, np.uint8)
+            self.assertEqual(analysis_rect(image.shape), rect)
+            scaled = resize_frame(image)
+            self.assertEqual(scaled.shape, (720, 1280, 3))
+            x, y, w, h = rect
+            self.assertTrue(np.all(scaled[y:y+h, x:x+w] == 123))
+            self.assertEqual(np.count_nonzero(scaled), w*h*3)
+            if (height, width) == (720, 1280):
+                self.assertIs(image, scaled)
+
+    def test_tiles_and_motion_use_the_same_fitted_coordinates(self):
+        from model import tiled_birds
+
+        src = np.zeros((480, 640, 3), np.uint8)
+        mask = np.zeros((720, 1280), np.uint8)
+        mask[0:8, 8:16] = 255  # Outside the picture, ignore this component.
+        mask[690:700, 1090:1100] = 255
+        target = dict(bbox=(1090, 690, 15, 15), conf=.9)
+        with patch("model.find_birds", side_effect=[[], [dict(target, bbox=(300, 300, 10, 10))]]) as find:
+            self.assertEqual(motion_roi_birds(None, False, src, mask, mask), [target])
+            self.assertEqual(find.call_count, 2)
+        with patch("model.find_birds", return_value=[dict(target, bbox=(620, 460, 10, 10))]):
+            self.assertEqual(tiled_birds(None, False, src), [target])
+
+    def test_small_markers_stay_centered_and_circles_stay_circular(self):
+        from frontend import Dashboard
+
+        for scale in (1, 2):
+            view = Dashboard(scale=scale)
+            x, y, w, h = view._bracket_box((118, 93, 8, 10))
+            self.assertEqual((w, h), (36, 36))
+            np.testing.assert_allclose([x+w/2, y+h/2], view._to_view(122, 98))
+            cx, cy = view._to_view(640, 360)
+            self.assertAlmostEqual(view._to_view(890, 360)[0]-cx, view._to_view(640, 610)[1]-cy)
+
+
 class CropTests(unittest.TestCase):
     def setUp(self):
         self.mask = np.zeros((720, 1280), np.uint8)

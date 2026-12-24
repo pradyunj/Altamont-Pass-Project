@@ -22,6 +22,13 @@ If you want to click where the turbine is on your own video:
 python main.py your_video.mp4 --pick-turbine
 ```
 
+The monitor fits each video inside a 1280 × 720 analysis frame without
+stretching it. For a 4:3 source, the picture starts at x = 160. If you
+previously measured a rotor on stretched footage, pick the hub and tip
+again. The three values passed to `--turbine` use the fitted frame's
+coordinates. Use a fixed view and a front-facing rotor for this circular
+approximation. The display shows a 2D projection and a simulated response.
+
 ### Controls
 - **H** — switch view (overlay, terrain, camera)
 - **Space** — pause / resume

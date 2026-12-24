@@ -126,7 +126,7 @@ def process_video(args) -> None:
     align = Stabilizer() if args.stabilize else None
     dashboard = None
     if not args.headless:
-        dashboard = Dashboard(calibrated, args.ui_scale)
+        dashboard = Dashboard(calibrated, args.ui_scale, live=is_live)
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
         cv2.resizeWindow(WINDOW_NAME, dashboard.width, dashboard.height)
 

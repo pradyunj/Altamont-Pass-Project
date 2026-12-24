@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 import config
-from model import BirdTracker, bbox_center
+from model import BirdTracker, analysis_rect, bbox_center
 
 
 def compute_tortuosity(points) -> float:
@@ -268,7 +268,12 @@ def video_fps(cap) -> float:
 def resize_frame(frame):
     if frame.shape[1] == config.FRAME_WIDTH and frame.shape[0] == config.FRAME_HEIGHT:
         return frame
-    return cv2.resize(frame, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
+    x, y, width, height = analysis_rect(frame.shape)
+    fitted = cv2.resize(frame, (width, height))
+    if (width, height) == (config.FRAME_WIDTH, config.FRAME_HEIGHT):
+        return fitted
+    return cv2.copyMakeBorder(fitted, y, config.FRAME_HEIGHT-y-height,
+                              x, config.FRAME_WIDTH-x-width, cv2.BORDER_CONSTANT)
 
 
 class FrameClock:

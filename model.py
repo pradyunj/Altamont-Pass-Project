@@ -380,19 +380,34 @@ def tile_starts(length, span):
     return [round(i * (length - span) / count) for i in range(count + 1)]
 
 
+def analysis_rect(source_shape):
+    """Image bounds (x, y, w, h) after fitting a native frame into the analysis canvas."""
+    height, width = source_shape[:2]
+    scale = min(config.FRAME_WIDTH / width, config.FRAME_HEIGHT / height)
+    w, h = max(1, round(width * scale)), max(1, round(height * scale))
+    return (config.FRAME_WIDTH-w)//2, (config.FRAME_HEIGHT-h)//2, w, h
+
+
+def _mapped_bird(bird, left, top, source_shape):
+    dx, dy, width, height = analysis_rect(source_shape)
+    sx, sy = width / source_shape[1], height / source_shape[0]
+    x, y, w, h = bird["bbox"]
+    u = min(width-1, max(0, round((left+x)*sx)))
+    v = min(height-1, max(0, round((top+y)*sy)))
+    box = (dx+u, dy+v, min(width-u, max(1, round(w*sx))),
+           min(height-v, max(1, round(h*sy))))
+    return dict(bird, bbox=box)
+
+
 def tiled_birds(model, is_coco, source):
     """Classify before downsampling and merge overlapping tile detections."""
     height, width = source.shape[:2]
-    sx, sy = config.FRAME_WIDTH / width, config.FRAME_HEIGHT / height
     candidates = []
     for top in tile_starts(height, 720):
         for left in tile_starts(width, 1280):
             crop = source[top:top+720, left:left+1280]
             for bird in find_birds(model, is_coco, crop):
-                x, y, w, h = bird["bbox"]
-                box = (round((left+x)*sx), round((top+y)*sy),
-                       max(1, round(w*sx)), max(1, round(h*sy)))
-                candidates.append(dict(bird, bbox=box))
+                candidates.append(_mapped_bird(bird, left, top, source.shape))
     kept = []
     for bird in sorted(candidates, key=lambda b: -b["conf"]):
         if all(compute_iou(bird["bbox"], b["bbox"]) < .45 for b in kept):
@@ -430,15 +445,11 @@ def motion_windows(mask, source_shape):
 def motion_roi_birds(model, is_coco, source, mask, resized_frame):
     """Run full-frame detection plus native crops around moving objects."""
     candidates = list(find_birds(model, is_coco, resized_frame))
-    src_h, src_w = source.shape[:2]
-    sx_out, sy_out = config.FRAME_WIDTH / src_w, config.FRAME_HEIGHT / src_h
-    for left, top, right, bottom in motion_windows(mask, source.shape):
+    x, y, w, h = analysis_rect(source.shape)
+    for left, top, right, bottom in motion_windows(mask[y:y+h, x:x+w], source.shape):
         crop = source[top:bottom, left:right]
         for bird in find_birds(model, is_coco, crop):
-            x, y, w, h = bird["bbox"]
-            box = (round((left + x) * sx_out), round((top + y) * sy_out),
-                   max(1, round(w * sx_out)), max(1, round(h * sy_out)))
-            candidates.append(dict(bird, bbox=box))
+            candidates.append(_mapped_bird(bird, left, top, source.shape))
 
     kept = []
     for bird in sorted(candidates, key=lambda b: -b["conf"]):

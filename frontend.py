@@ -50,13 +50,11 @@ def make_heat_palette():
 
 
 def heading_text(vx, vy):
+    """Image angle measured clockwise from up. No world orientation is assumed."""
     if abs(vx) < 1e-2 and abs(vy) < 1e-2:
         return "---"
     deg = (math.degrees(math.atan2(vy, vx)) + 90) % 360
-    dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-            "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
-    label = dirs[int((deg + 11.25) // 22.5) % 16]
-    return f"{int(deg):03d}° {label}"
+    return f"{round(deg) % 360:03d}°"
 
 
 def draw_bird_icon(draw, x, y, span, color, scale):
@@ -141,9 +139,16 @@ class Dashboard:
     view_w = 1180
     side_w = 420
 
-    def __init__(self, calibrated=False, scale=1):
+    def __init__(self, calibrated=False, scale=1, *, live=False):
         self.calibrated = calibrated
+        self.live = live
         self.scale = max(1, min(2, scale))
+        # Analysis coordinates and display supersampling are separate transforms.
+        self.fit = min(self.view_w / config.FRAME_WIDTH, self.height / config.FRAME_HEIGHT)
+        self.image_w = round(config.FRAME_WIDTH * self.fit)
+        self.image_h = round(config.FRAME_HEIGHT * self.fit)
+        self.left = (self.view_w - self.image_w) // 2
+        self.top = (self.height - self.image_h) // 2
         self.heat = np.zeros((180, 320), np.float32)
         self.heat_lut = make_heat_palette()
         self.layer = 0  # 0 = Overlay, 1 = Terrain, 2 = Camera
@@ -158,18 +163,24 @@ class Dashboard:
 
     def observe(self, visible, dt):
         self.heat *= math.exp(-dt / 12.0)
+        rows, cols = self.heat.shape
         for bird, flight in visible.values():
             if bird["confirmed"]:
-                gx = int(flight["x"] / config.FRAME_WIDTH * 320)
-                gy = int(flight["y"] / config.FRAME_HEIGHT * 180)
-                if 0 <= gx < 320 and 0 <= gy < 180:
+                gx = math.floor(flight["x"] * cols / config.FRAME_WIDTH)
+                gy = math.floor(flight["y"] * rows / config.FRAME_HEIGHT)
+                if 0 <= gx < cols and 0 <= gy < rows:
                     self.heat[gy, gx] += min(dt, 0.25)
 
     def _build_viewport_rgb(self, frame):
+        size = (self.image_w, self.image_h)
+        region = np.s_[self.top:self.top + self.image_h, self.left:self.left + self.image_w]
         if self.layer == 1:
             base = build_altamont_hills(self.view_w, self.height).copy()
         else:
-            base = cv2.resize(frame, (self.view_w, self.height))[:, :, ::-1]
+            base = cv2.copyMakeBorder(cv2.cvtColor(cv2.resize(frame, size), cv2.COLOR_BGR2RGB),
+                                      self.top, self.height - self.image_h - self.top,
+                                      self.left, self.view_w - self.image_w - self.left,
+                                      cv2.BORDER_CONSTANT, value=tuple(bytes.fromhex(BG_DARK[1:])))
 
         if self.layer == 2:
             return base
@@ -178,14 +189,21 @@ class Dashboard:
         peak = float(density.max())
         if peak > 1e-4:
             norm = np.sqrt(density / peak)
-            idx = cv2.resize((norm * 255).astype(np.uint8), (self.view_w, self.height))
-            alpha = cv2.resize((norm * 0.58).astype(np.float32), (self.view_w, self.height))[:, :, None]
+            idx = cv2.resize((norm * 255).astype(np.uint8), size)
+            alpha = cv2.resize(norm * 0.58, size)[:, :, None]
             heat_rgb = self.heat_lut[idx].astype(np.float32)
-            base = np.clip(base.astype(np.float32) * (1.0 - alpha) + heat_rgb * alpha, 0, 255).astype(np.uint8)
+            base[region] = np.clip(base[region] * (1.0 - alpha) + heat_rgb * alpha, 0, 255)
         return base
 
     def _to_view(self, x, y):
-        return x * (self.view_w / config.FRAME_WIDTH), y * (self.height / config.FRAME_HEIGHT)
+        return self.left + x * self.fit, self.top + y * self.fit
+
+    def _bracket_box(self, bbox):
+        """Enlarge small markers about the measured center, preserving its location."""
+        x, y, w, h = bbox
+        cx, cy = self._to_view(x + w / 2, y + h / 2)
+        w, h = max(36, w * self.fit), max(36, h * self.fit)
+        return cx - w / 2, cy - h / 2, w, h
 
     def _draw_reticle(self, draw, cx, cy, r, color, scale):
         s = scale
@@ -195,12 +213,12 @@ class Dashboard:
         draw.ellipse(((cx - ir) * s, (cy - ir) * s, (cx + ir) * s, (cy + ir) * s), outline=color, width=max(1, s))
 
         # Radial degree tick marks around the swept zone
-        for deg in range(0, 360, 5):
+        for deg in range(0, 360, 5 if r >= 50 else 30):
             rad = math.radians(deg)
             if deg % 90 == 0:
-                t_in, t_out = r - 18, r + 14
+                t_in, t_out = r - min(18, r * 0.3), r + min(14, r * 0.25)
             elif deg % 30 == 0:
-                t_in, t_out = r - 12, r + 4
+                t_in, t_out = r - min(12, r * 0.2), r + min(4, r * 0.1)
             else:
                 t_in, t_out = r - 6, r
             x1, y1 = cx + math.cos(rad) * t_in, cy + math.sin(rad) * t_in
@@ -238,7 +256,7 @@ class Dashboard:
             fill="#94A3B8",
             outline="#64748B",
         )
-        draw_turbine_blades(draw, cx, cy, r * 0.86, self.angle, s, fill="#F8FAFC", outline="#94A3B8")
+        draw_turbine_blades(draw, cx, cy, r, self.angle, s, fill="#F8FAFC", outline="#94A3B8")
 
     def draw(self, frame, fps, mode, monitor, dt):
         self.observe(monitor.visible, dt)
@@ -248,11 +266,10 @@ class Dashboard:
         s = self.scale
         canvas = Image.new("RGB", (self.width * s, self.height * s), BG_DARK)
 
-        # Paste viewport
+        # Clip graphics at the viewport edge, including off-center rotor disks.
         view_rgb = self._build_viewport_rgb(frame)
         view_img = Image.fromarray(view_rgb).resize((self.view_w * s, self.height * s), Image.BILINEAR)
-        canvas.paste(view_img, (0, 0))
-        pen = ImageDraw.Draw(canvas, "RGBA")
+        pen = ImageDraw.Draw(view_img, "RGBA")
 
         def txt(x, y, val, size, color=TEXT_MAIN, style="regular", anchor="lm"):
             pen.text((x * s, y * s), str(val), fill=color, font=get_font(size * s, style), anchor=anchor)
@@ -268,14 +285,17 @@ class Dashboard:
 
         # Turbine reticle (+ simulated turbine in terrain view)
         tcx, tcy = self._to_view(*config.TURBINE_CENTER)
-        tr = config.ROTOR_RADIUS_PX * (self.view_w / config.FRAME_WIDTH)
+        tr = config.ROTOR_RADIUS_PX * self.fit
         if self.layer == 1:
             self._draw_demo_turbine(pen, tcx, tcy, tr, s)
 
-        reticle_color = RED if monitor.threat_ids else (AMBER if monitor.curtailing else "#475569B8")
+        reticle_color = RED if monitor.threat_ids else (AMBER if monitor.curtailing else "#8297B6D0")
         self._draw_reticle(pen, tcx, tcy, tr, reticle_color, s)
 
-        # Draw tracked birds, trails, brackets, and 5s dotted forecast
+        # Only project as far as the first 2D entry or five seconds, whichever comes first.
+        right, bottom = self.left + self.image_w, self.top + self.image_h
+        demo = mode.startswith("DEMO")
+        path_shown = False
         for tid, (bird, flight) in monitor.visible.items():
             selected = bird is monitor.target
             accent = AMBER if selected else "#E6EDF3"
@@ -285,17 +305,18 @@ class Dashboard:
                 pen.line([(px * s, py * s) for px, py in trail], fill=accent, width=max(2, 2 * s))
 
             bx, by = self._to_view(flight["x"], flight["y"])
-            if not (0 <= bx <= self.view_w and 0 <= by <= self.height):
+            if not (self.left <= bx < right and self.top <= by < bottom):
                 continue
 
-            if selected and self.layer != 2:
+            if selected and self.layer != 2 and flight["ttc"] > 0 and (flight.get("vx") or flight.get("vy")):
                 horizon = min(5.0, flight["ttc"])
-                dx = flight.get("vx", 0.0) * horizon * (self.view_w / config.FRAME_WIDTH)
-                dy = flight.get("vy", 0.0) * horizon * (self.height / config.FRAME_HEIGHT)
+                dx = flight.get("vx", 0.0) * horizon * self.fit
+                dy = flight.get("vy", 0.0) * horizon * self.fit
                 for step in range(1, 15):
                     u = step / 14.0
                     px, py = bx + dx * u, by + dy * u
-                    if 10 < px < self.view_w - 10 and 10 < py < self.height - 10:
+                    if self.left + 3 < px < right - 3 and self.top + 3 < py < bottom - 3:
+                        path_shown = True
                         pen.ellipse(((px - 2.5) * s, (py - 2.5) * s, (px + 2.5) * s, (py + 2.5) * s), fill=AMBER)
 
             # Bird icon in terrain mode, corner brackets on all modes
@@ -304,32 +325,39 @@ class Dashboard:
 
             bbox = bird.get("bbox")
             if bbox:
-                rx, ry = self._to_view(bbox[0], bbox[1])
-                rw = bbox[2] * (self.view_w / config.FRAME_WIDTH)
-                rh = bbox[3] * (self.height / config.FRAME_HEIGHT)
-                self._draw_brackets(pen, rx, ry, max(36, rw), max(36, rh), accent, s)
-                tag_x, tag_y = rx, max(16, ry - 32)
+                rx, ry, rw, rh = self._bracket_box(bbox)
             else:
                 half = 34 if selected else 24
-                self._draw_brackets(pen, bx - half, by - half, half * 2, half * 2, accent, s)
-                tag_x, tag_y = bx - half, max(16, by - half - 32)
+                rx, ry, rw, rh = bx - half, by - half, half * 2, half * 2
+            self._draw_brackets(pen, rx, ry, rw, rh, accent, s)
+            tag_y = ry - 32 if ry >= self.top + 36 else ry + rh + 8
+            tag_y = max(self.top + 4, min(tag_y, bottom - 28))
 
             if selected:
-                conf_txt = f"  P:{bird['conf']:.2f}" if not mode.startswith("DEMO") else ""
+                conf_txt = f"  SCORE {bird['conf']:.2f}" if not demo else ""
                 label = f"TRK-{tid:02d}  {bird['name'].upper()}{conf_txt}"
                 tw = int(get_font(13 * s, "mono").getlength(label) / s) + 18
-                tag_x = min(tag_x, self.view_w - tw - 12)
+                tag_x = max(self.left + 4, min(rx, right - tw - 4))
                 rbox(tag_x, tag_y, tw, 24, AMBER, radius=4)
                 txt(tag_x + 9, tag_y + 12, label, 13, "#111418", "mono")
             else:
                 label = f"TRK-{tid:02d}"
                 tw = int(get_font(12 * s, "mono").getlength(label) / s) + 14
+                tag_x = max(self.left + 4, min(rx, right - tw - 4))
                 rbox(tag_x, tag_y, tw, 22, "#14181ED8", BORDER, radius=4)
                 txt(tag_x + 7, tag_y + 11, label, 12, TEXT_MAIN, "mono")
 
-        # Viewport HUD pills (top-left, bottom-left, bottom-right)
-        feed_tag = "DEMO" if mode.startswith("DEMO") else "LIVE"
-        pill_text = f"CAM-01  •  {int(round(fps))} FPS  •  {feed_tag}"
+        if self.layer == 1:
+            canvas.paste(view_img, (0, 0))
+        else:
+            bounds = (self.left * s, self.top * s, right * s, bottom * s)
+            canvas.paste(view_img.crop(bounds), bounds)
+        pen = ImageDraw.Draw(canvas, "RGBA")
+
+        # Distinguish source and loop rate from the simulated rotor response.
+        feed_tag = "SYNTHETIC DEMO" if demo else ("LIVE CAMERA" if self.live else "VIDEO FILE")
+        rate = f"{fps:.0f} FPS" if fps > 0 else "STARTING"
+        pill_text = f"{feed_tag}  •  {'SIM' if demo else 'LOOP'} {rate}"
         pw = int(get_font(13 * s, "mono").getlength(pill_text) / s) + 40
         rbox(18, 18, pw, 32, "#14181EE0", BORDER, radius=6)
         pen.ellipse((30 * s, 30 * s, 38 * s, 38 * s), fill=GREEN)
@@ -340,8 +368,12 @@ class Dashboard:
         rbox(18, self.height - 52, 220, 34, "#14181ED8", BORDER, radius=6)
         txt(30, self.height - 35, f"{layer_name}  •  {zone_name}", 12, TEXT_MAIN, "mono")
 
-        rbox(self.view_w - 230, self.height - 52, 212, 34, "#14181ED8", BORDER, radius=6)
-        txt(self.view_w - 124, self.height - 35, f"TRACKS: {len(monitor.visible)}  •  5s PATH", 12, TEXT_MAIN, "mono", "mm")
+        summary = f"TRACKS {len(monitor.visible)}"
+        if path_shown:
+            summary += "  •  PATH UP TO 5 s"
+        pw = int(get_font(12 * s, "mono").getlength(summary) / s) + 32
+        rbox(self.view_w - 18 - pw, self.height - 52, pw, 34, "#14181ED8", BORDER, radius=6)
+        txt(self.view_w - 18 - pw / 2, self.height - 35, summary, 12, TEXT_MAIN, "mono", "mm")
 
         # Sidebar separator
         sx = self.view_w
@@ -349,7 +381,7 @@ class Dashboard:
 
         # 1. Sidebar Header
         txt(sx + 24, 38, "ALTAMONT PASS", 22, TEXT_MAIN, "bold")
-        txt(sx + 24, 62, "TURBINE MONITOR // T-04", 12, TEXT_DIM, "mono")
+        txt(sx + 24, 62, "ROTOR SIMULATION", 12, TEXT_DIM, "mono")
 
         if monitor.threat_ids:
             st_label, st_col, st_bg = "SLOWING", RED, RED_BG
@@ -363,7 +395,7 @@ class Dashboard:
         txt(self.width - 104, 43, st_label, 12, st_col, "mono")
         pen.line([((sx + 24) * s, 84 * s), ((self.width - 24) * s, 84 * s)], fill=BORDER, width=max(1, s))
 
-        # 2. Rotor Telemetry Card (spinning 3-blade turbine dial + segmented pitch gauge)
+        # 2. Simulated rotor and speed gauge
         rbox(sx + 24, 102, self.side_w - 48, 306, CARD_BG, BORDER, radius=10)
         dial_cx, dial_cy, dial_r = sx + self.side_w // 2, 218, 86
         pen.ellipse(
@@ -386,7 +418,7 @@ class Dashboard:
         txt(dial_cx, dial_cy + 28, f"{monitor.turbine.rpm:.1f} RPM", 15, TEXT_MAIN, "mono", "mm")
 
         # Segmented blade pitch gauge
-        txt(sx + 40, 336, "ROTOR SPEED", 12, TEXT_DIM, "mono")
+        txt(sx + 40, 336, "SIMULATED SPEED", 12, TEXT_DIM, "mono")
         txt(self.width - 40, 336, f"PITCH {monitor.turbine.pitch:.1f}°", 12, TEXT_MAIN, "mono", "rm")
 
         segs = 24
@@ -419,30 +451,35 @@ class Dashboard:
             )
 
         track_id = next((n for n, (b, _) in monitor.visible.items() if b is target), None)
+        samples = len(monitor.paths[track_id].trail) if track_id is not None else 0
         t_header = f"TRACK #{track_id:02d} — {target['name'].upper()}" if target else "NO ACTIVE TARGET"
         txt(sx + 44, 452, t_header, 13, TEXT_MAIN if target else TEXT_DIM, "mono")
 
         if flight and math.isfinite(flight["ttc"]):
-            ttc_str = f"TTC {flight['ttc']:.1f}s"
+            ttc_str = f"{flight['ttc']:.1f} s" if flight["ttc"] > 0 else "INSIDE DISK"
             ttc_col = RED if flight["ttc"] <= config.TTC_CRITICAL_S else AMBER
+        elif target and samples < 2:
+            ttc_str, ttc_col = "MEASURING", TEXT_DIM
         elif target:
-            ttc_str, ttc_col = "CLEAR PATH", GREEN
+            ttc_str, ttc_col = "NO 2D ENTRY", TEXT_MAIN
         else:
             ttc_str, ttc_col = "SCANNING", TEXT_DIM
 
         txt(sx + 44, 492, ttc_str, 28, ttc_col, "bold")
-        txt(sx + 44, 518, "TIME TO BLADE ZONE", 11, TEXT_DIM, "mono")
+        txt(sx + 44, 518, "PROJECTED DISK ENTRY  /  IMAGE PLANE", 11, TEXT_DIM, "mono")
         pen.line([((sx + 44) * s, 536 * s), ((self.width - 40) * s, 536 * s)], fill=BORDER, width=max(1, s))
 
         speed = math.hypot(flight.get("vx", 0), flight.get("vy", 0)) if flight else 0.0
         head = heading_text(flight.get("vx", 0), flight.get("vy", 0)) if flight else "---"
         tort = flight.get("tortuosity", 1.0) if flight else 0.0
-        path_lbl = ("DIRECT" if tort >= config.TORTUOSITY_THRESHOLD else "SOARING") if flight else "---"
-        conf_lbl = (f"{target['conf']:.0%}" if not mode.startswith("DEMO") else "DEMO") if target else "---"
+        path_lbl = "---"
+        if samples >= config.TORTUOSITY_MIN_POINTS and speed >= .01:
+            path_lbl = "DIRECT" if tort >= config.TORTUOSITY_THRESHOLD else "CURVED"
+        conf_lbl = (f"{target['conf']:.0%}" if not demo else "DEMO") if target else "---"
 
         txt(sx + 44, 560, "SPEED:", 12, TEXT_DIM, "mono")
         txt(sx + 104, 560, f"{speed:.0f} px/s" if flight else "---", 12, TEXT_MAIN, "mono")
-        txt(sx + 216, 560, "HEADING:", 12, TEXT_DIM, "mono")
+        txt(sx + 216, 560, "ANGLE (0° UP)", 12, TEXT_DIM, "mono")
         txt(self.width - 40, 560, head, 12, TEXT_MAIN, "mono", "rm")
 
         txt(sx + 44, 594, "FLIGHT:", 12, TEXT_DIM, "mono")
@@ -452,7 +489,7 @@ class Dashboard:
 
         # 4. Automated Response Card + RPM Sparkline
         rbox(sx + 24, 656, self.side_w - 48, 174, CARD_BG, BORDER, radius=10)
-        txt(sx + 40, 680, "AUTOMATED RESPONSE", 12, TEXT_DIM, "mono")
+        txt(sx + 40, 680, "SIMULATED RESPONSE", 12, TEXT_DIM, "mono")
         pitch_state = "FEATHERING" if monitor.threat_ids else ("HOLDING" if monitor.curtailing else "STANDBY")
         triggers = ", ".join(f"#{i}" for i in monitor.threat_ids[:4]) or "NONE"
         rows = [
