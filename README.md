@@ -51,9 +51,18 @@ python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy
   `--association overlap`. It recovers large overlapping boxes when wing
   movement breaks the center-based match. This experimental option can
   confuse two birds that pass close together. It does not identify species.
+- Two more options are available for offline experiments. `--association
+  fast-start` links an isolated unmatched pair across adjacent frames up
+  to 100 pixels apart if their longest sides differ by at most a factor
+  of two. The radius assumes 1280 × 720 video at 25 fps. It can join
+  unrelated birds. `--association weak` admits scores above 0.05 only
+  after strong matching, on a track with two prior observations and a
+  strong detection within two frames. Weaker boxes can add clutter.
 - `timeline` contains processed frame numbers (starting at zero), completion
   lag in milliseconds and track IDs. A missing frame was skipped. An empty
-  track list means the detector returned no birds on that processed frame.
+  track list means no birds were retained on that processed frame.
+  `confidence` is the detector cutoff and `new_track_confidence` is the
+  cutoff to start a track. Both are strict lower bounds.
 - Each `xywh` uses the original video's pixel coordinates. When five recent
   observations support a fit, `forecast_xy` predicts the center five frame
   periods ahead. A nonpositive `remaining_ms` means the prediction arrived

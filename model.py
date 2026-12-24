@@ -149,7 +149,9 @@ def infer_size(frame, max_size: int) -> int:
     return min(max_size, max(320, ((side + 31) // 32) * 32))
 
 
-def find_birds(model, is_coco: bool, frame, *, pilot_size=None) -> list:
+def find_birds(model, is_coco: bool, frame, *, pilot_size=None, pilot_confidence=None) -> list:
+    if pilot_confidence is not None and (pilot_size is None or not 0 < pilot_confidence < 1):
+        raise ValueError("A pilot confidence needs a pilot size and a score between zero and one")
     if pilot_size is not None:
         if isinstance(model, TwoStageModel) or model.names != {0: "bird"}:
             raise ValueError("Pilot sizing requires a single-class bird detector")
@@ -160,7 +162,8 @@ def find_birds(model, is_coco: bool, frame, *, pilot_size=None) -> list:
     generic = model.names == {0: "bird"}
     if generic:
         size = infer_size(frame, config.DETECTOR_SIZE) if isinstance(frame, np.ndarray) else config.DETECTOR_SIZE
-        results = model.predict(source=frame, verbose=False, imgsz=pilot_size or size, conf=config.DETECTOR_CONFIDENCE)
+        threshold = config.DETECTOR_CONFIDENCE if pilot_confidence is None else pilot_confidence
+        results = model.predict(source=frame, verbose=False, imgsz=pilot_size or size, conf=threshold)
     elif is_coco:
         size = infer_size(frame, config.INFERENCE_SIZE) if isinstance(frame, np.ndarray) else config.INFERENCE_SIZE
         results = model.predict(source=frame, verbose=False, imgsz=size, conf=config.CONFIDENCE_THRESHOLD, classes=[config.COCO_BIRD_CLASS])

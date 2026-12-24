@@ -40,6 +40,20 @@ def paced_replay(cap, count, fps, policy, process, *, clock=time.perf_counter, w
     return outputs, lag_ms
 
 
+PACED_MODES = ("hybrid", "overlap", "fast-start", "weak")
+
+
+def paced_tracker(association):
+    """Fixed experimental settings for offline replay only."""
+    if association == "fast-start":
+        return ReplayAssociation("hybrid", start_radius=100)
+    if association == "weak":
+        return ReplayAssociation("hybrid", weak_floor=.05)
+    if association not in PACED_MODES:
+        raise ValueError("Unknown paced association")
+    return ReplayAssociation(association)
+
+
 def paced_video(video, weights, *, policy="latest", size=832, frames=125, association="hybrid"):
     """Headless local replay. Emit native coordinates and actual delivery lag."""
     import hashlib
@@ -53,17 +67,16 @@ def paced_video(video, weights, *, policy="latest", size=832, frames=125, associ
         raise ValueError("Use trusted local .pt weights")
     if type(frames) is not int or frames < 1 or size not in (320, 512, 640, 832):
         raise ValueError("Expected a positive frame limit and supported detector size")
-    if association not in ("hybrid", "overlap"):
-        raise ValueError("Expected hybrid or overlap association")
+    tracker = paced_tracker(association)
     import torch
     model, coco = load_model(str(weights.resolve()))
     if coco or model.names != {0: "bird"}:
         raise ValueError("Paced replay needs a single-class bird detector")
     model.add_callback("on_predict_start", lambda _: torch.set_num_threads(3))
-    tracker = ReplayAssociation(association)
+    threshold = tracker.weak_floor or config.DETECTOR_CONFIDENCE
 
     def process(image, index):
-        birds = find_birds(model, False, image, pilot_size=size)
+        birds = find_birds(model, False, image, pilot_size=size, pilot_confidence=threshold)
         merged = crop_predictions(image, birds, [], None)
         return tracker.update(merged, index, fps)
 
@@ -74,7 +87,7 @@ def paced_video(video, weights, *, policy="latest", size=832, frames=125, associ
         ok, first = cap.read()
         if not ok or count < 1 or not math.isfinite(fps) or fps <= 0:
             raise ValueError("Cannot read video or determine its constant frame rate")
-        find_birds(model, False, first, pilot_size=size)
+        find_birds(model, False, first, pilot_size=size, pilot_confidence=threshold)
         # Reopen instead of relying on approximate keyframe seeking.
         cap.release()
         cap = cv2.VideoCapture(str(video.resolve()))
@@ -94,7 +107,8 @@ def paced_video(video, weights, *, policy="latest", size=832, frames=125, associ
         timeline.append(dict(frame=index, lag_ms=lag[index], tracks=tracks))
     return dict(fps=fps, width=first.shape[1], height=first.shape[0], frames=count,
                 processed=len(outputs), policy=policy, size=size, forecast_frames=5,
-                confidence=config.DETECTOR_CONFIDENCE, association=association,
+                confidence=threshold, association=association,
+                new_track_confidence=config.DETECTOR_CONFIDENCE, start_radius_px=tracker.start_radius,
                 weights_sha256=hashlib.sha256(weights.read_bytes()).hexdigest(),
                 timeline=timeline)
 
@@ -748,12 +762,23 @@ class ReplayAssociation:
     Offline comparison only: no optical tracking, motion gate or species voting.
     """
 
-    def __init__(self, mode="base", *, max_span_frames=8):
+    def __init__(self, mode="base", *, max_span_frames=8, weak_floor=None, start_radius=None):
         if type(max_span_frames) is not int or max_span_frames < 4:
             raise ValueError("Five observations need a span of at least four frames")
         self.max_span_frames = max_span_frames
         if mode not in ASSOCIATION_MODES:
             raise ValueError("Unknown association mode")
+        if weak_floor is not None or start_radius is not None:
+            import config
+            if mode != "hybrid":
+                raise ValueError("Second-stage matching requires hybrid association")
+            if weak_floor is not None and not 0 < weak_floor < config.DETECTOR_CONFIDENCE:
+                raise ValueError("Weak score must be positive and below the detector threshold")
+            if start_radius is not None and not 0 < start_radius < math.inf:
+                raise ValueError("Expected a positive finite initial radius")
+        self.weak_floor = weak_floor
+        self.start_radius = start_radius
+        self.last_strong = {}
         self.mode = mode
         self.tracks = {}
         self.next_id = 1
@@ -770,6 +795,11 @@ class ReplayAssociation:
                        if now-t.history[-1][0] <= config.LOST_TARGET_S+1e-9}
         self.dwell = {i: v for i, v in self.dwell.items() if i in self.tracks}
         previous = list(self.tracks.values())
+        weak = []
+        if self.weak_floor is not None:
+            self.last_strong = {i: t for i, t in self.last_strong.items() if i in self.tracks}
+            weak = [b for b in birds if self.weak_floor < b["conf"] <= config.DETECTOR_CONFIDENCE]
+            birds = [b for b in birds if b["conf"] > config.DETECTOR_CONFIDENCE]
 
         def cost(track, bird):
             if self.mode == "base":
@@ -826,6 +856,39 @@ class ReplayAssociation:
                         continue
                     if min(max(track.target["bbox"][2:]), max(birds[j]["bbox"][2:])) >= 96:
                         matches[j] = track
+        if self.start_radius is not None and previous and birds:
+            # A first observation has no velocity yet. Keep established matches
+            # and require a unique pair among the remaining strong detections.
+            used = set(matches.values())
+            choices = np.zeros((len(previous), len(birds)), dtype=bool)
+            for i, track in enumerate(previous):
+                if (track in used or len(track.history) != 1 or
+                        abs(now-track.history[-1][0]-1/fps) > 1e-9):
+                    continue
+                old_size = max(track.target["bbox"][2:])
+                for j, bird in enumerate(birds):
+                    if j in matches:
+                        continue
+                    size = max(bird["bbox"][2:])
+                    distance = math.dist(track.history[-1][1], bbox_center(bird["bbox"]))
+                    choices[i, j] = (max(old_size, size) <= 2*min(old_size, size) and
+                                     distance <= self.start_radius)
+            for i, j in zip(*np.where(choices)):
+                if choices[i].sum() == choices[:, j].sum() == 1:
+                    matches[j] = previous[i]
+
+        if weak:
+            # Weak hits cannot start a track or extend its lifetime indefinitely.
+            used = set(matches.values())
+            recent = [t for t in previous if t not in used and len(t.history) >= 2
+                      and index-self.last_strong[t.number] <= 2]
+            if recent:
+                costs = [[cost(track, bird) for bird in weak] for track in recent]
+                rows, cols = linear_sum_assignment(costs)
+                for i, j in zip(rows, cols):
+                    if costs[i][j] < 1e9:
+                        matches[len(birds)] = recent[i]
+                        birds.append(weak[j])
         visible = []
         for j, bird in enumerate(birds):
             track = matches.get(j)
@@ -834,6 +897,8 @@ class ReplayAssociation:
                 self.tracks[self.next_id] = track
                 self.next_id += 1
             center = bbox_center(bird["bbox"])
+            if self.weak_floor is not None and bird["conf"] > config.DETECTOR_CONFIDENCE:
+                self.last_strong[track.number] = index
             track.history.append((now, center))
             track.target = bird
             output = dict(bird, track_id=track.number)
@@ -1604,7 +1669,7 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, choices=(320, 512, 640, 832), help="paced input size")
     parser.add_argument("--frames", type=int, help="paced frame limit (default 125)")
     parser.add_argument("--render", type=Path, help="save a new MP4 after timed replay")
-    parser.add_argument("--association", choices=("hybrid", "overlap"), help="paced tracking mode")
+    parser.add_argument("--association", choices=PACED_MODES, help="paced tracking mode")
     parser.add_argument("--track", type=int, help="verified bird ID in this run; omit for a missed bird")
     parser.add_argument("--weights", type=Path, help="trusted local .pt detector for --crops or --paced")
     parser.add_argument("--stride", type=int, help="every Nth labeled frame per clip for --weights")

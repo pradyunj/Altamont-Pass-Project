@@ -108,6 +108,56 @@ class AssociationTests(unittest.TestCase):
     def bird(x, size=12):
         return dict(bbox=(x, 10, size, size), conf=.8)
 
+    def test_weak_boxes_need_two_observations_and_recent_strong_support(self):
+        tracker = ReplayAssociation("hybrid", weak_floor=.05)
+        weak = dict(self.bird(30), conf=.1)
+        self.assertEqual(tracker.update([weak], 0, 25), [])
+        tracker.update([self.bird(30)], 1, 25)
+        self.assertEqual(tracker.update([weak], 2, 25), [])
+        tracker.update([self.bird(30)], 3, 25)
+        for i in (4, 5):
+            boxes = tracker.update([weak, dict(weak, bbox=(400, 0, 12, 12))], i, 25)
+            self.assertEqual([b["track_id"] for b in boxes], [1])
+        self.assertEqual(tracker.update([weak], 6, 25), [])
+        self.assertEqual(tracker.next_id, 2)
+
+    def test_strong_assignment_precedes_weak_and_respects_floor(self):
+        tracker = ReplayAssociation("hybrid", weak_floor=.05)
+        for i in range(4):
+            tracker.update([self.bird(30), self.bird(110)], i, 25)
+        boxes = [dict(self.bird(30), conf=.11), self.bird(40), dict(self.bird(110), conf=.05)]
+        out = tracker.update(boxes, 4, 25)
+        self.assertEqual([(b["track_id"], b["conf"]) for b in out], [(1, .8)])
+        self.assertIn("forecast", out[0])
+        self.assertEqual(len(boxes), 3)
+        out = tracker.update([dict(self.bird(110), conf=.25)], 5, 25)
+        self.assertEqual(out[0]["track_id"], 2)
+        self.assertIn("forecast", out[0])
+        for i in range(6, 20):
+            tracker.update([], i, 25)
+        self.assertEqual(tracker.last_strong, {})
+
+    def test_unique_fast_start_only_uses_adjacent_compatible_singletons(self):
+        for previous, current, step, expected in [
+            ([0], [90], 1, [1]), ([0], [101], 1, [2]), ([0], [90], 2, [2]),
+            ([0], [80, 90], 1, [2, 3]), ([0, 10], [90], 1, [3]),
+            ([0], [90, 4], 1, [2, 1])
+        ]:
+            tracker = ReplayAssociation("hybrid", start_radius=100)
+            tracker.update([self.bird(x) for x in previous], 0, 25)
+            out = tracker.update([self.bird(x) for x in current], step, 25)
+            self.assertEqual([b["track_id"] for b in out], expected)
+        tracker = ReplayAssociation("hybrid", start_radius=100)
+        tracker.update([self.bird(0)], 0, 25)
+        self.assertEqual(tracker.update([self.bird(60, 36)], 1, 25)[0]["track_id"], 2)
+
+    def test_invalid_secondary_match_configuration(self):
+        for mode, opts in [("base", dict(weak_floor=.1)), ("overlap", dict(start_radius=100)),
+                           ("hybrid", dict(weak_floor=.25)), ("hybrid", dict(weak_floor=0)),
+                           ("hybrid", dict(start_radius=float("nan")))]:
+            with self.assertRaises(ValueError):
+                ReplayAssociation(mode, **opts)
+
     def test_slow_inference_spreads_five_observations(self):
         with self.assertRaises(ValueError):
             ReplayAssociation(max_span_frames=3)
@@ -329,6 +379,23 @@ class ConfirmationTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_lower_score_request_is_local_to_the_pilot(self):
+        import config
+        from research import paced_tracker
+        pilot = Mock(names={0: "bird"})
+        pilot.predict.return_value = [Mock(boxes=[])]
+        frame = np.zeros((320, 320, 3), np.uint8)
+        low = paced_tracker("weak").weak_floor
+        self.assertEqual(paced_tracker("fast-start").start_radius, 100)
+        find_birds(pilot, False, frame, pilot_size=512, pilot_confidence=low)
+        find_birds(pilot, False, frame)
+        self.assertEqual([c.kwargs["conf"] for c in pilot.predict.call_args_list],
+                         [.05, config.DETECTOR_CONFIDENCE])
+        with self.assertRaises(ValueError):
+            find_birds(pilot, False, frame, pilot_confidence=low)
+        with self.assertRaises(ValueError):
+            paced_tracker("unknown")
+
     def test_pilot_size_is_local_to_one_call(self):
         tile = np.zeros((320, 320, 3), np.uint8)
         pilot = Mock(names={0: "bird"})
