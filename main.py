@@ -3,6 +3,7 @@ import csv
 import os
 import sys
 import math
+from contextlib import ExitStack
 from types import SimpleNamespace
 import time
 from datetime import datetime
@@ -37,7 +38,7 @@ def get_args():
     parser.add_argument("--every", type=int, default=5, help="run detector every N frames")
     parser.add_argument("--tracker", default="MIL", choices=["MIL", "CSRT", "KCF", "MOSSE"])
     parser.add_argument("--serial", help="serial port for hardware controller")
-    parser.add_argument("--log", help="output CSV path")
+    parser.add_argument("--log", help="new telemetry CSV path (existing files are kept)")
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--headless", action="store_true", help="run without opening a window")
     parser.add_argument("--turbine", type=int, nargs=3, metavar=("X", "Y", "RADIUS"), help="hub x, y and blade radius")
@@ -111,39 +112,52 @@ def process_video(args) -> None:
         print(f"{args.tracker} isn't in this OpenCV build. Options: {', '.join(available_trackers())}")
         return
 
-    cap = open_video(args.source)
-    if cap is None:
-        return
-
-    is_live = args.source == "webcam" or args.source.isdigit()
-    clock = FrameClock(cap, is_live)
-
-    calibrated = set_turbine(args, cap)
-    model, is_coco = load_model(args.model)
-    serial = SerialLink(args.serial) if args.serial else None
-    monitor = Monitor(model, is_coco, args.every, args.tracker, serial)
-    monitor.birds.tiles = args.tiles
-    align = Stabilizer() if args.stabilize else None
-    dashboard = None
-    if not args.headless:
-        dashboard = Dashboard(calibrated, args.ui_scale, live=is_live)
-        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
-        cv2.resizeWindow(WINDOW_NAME, dashboard.width, dashboard.height)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     csv_path = args.log or os.path.join(results_dir, f"{timestamp}_telemetry.csv")
-    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
-    csv_file = open(csv_path, "w", newline="")
-    csv_writer = csv.writer(csv_file)
-    csv_writer.writerow(CSV_COLUMNS)
+    conflict = f"Log already exists. Choose a new --log path. Kept {csv_path}"
+    if os.path.lexists(csv_path):
+        raise SystemExit(conflict)
 
-    mode = f"YOLO/{args.every} + {args.tracker}"
-    frame_num = 0
-    loop_fps = 0.0
-    start_time = time.perf_counter()
-    next_frame_time = start_time
+    with ExitStack() as resources:
+        cap = open_video(args.source)
+        if cap is None:
+            return
 
-    try:
+        resources.callback(cap.release)
+        is_live = args.source == "webcam" or args.source.isdigit()
+        clock = FrameClock(cap, is_live)
+
+        calibrated = set_turbine(args, cap)
+        model, is_coco = load_model(args.model)
+        os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+        # Keep the exclusive create even after the early check. Another run
+        # may have claimed this name while we were loading the detector.
+        try:
+            csv_file = resources.enter_context(open(csv_path, "x", newline=""))
+        except FileExistsError:
+            raise SystemExit(conflict) from None
+        serial = SerialLink(args.serial) if args.serial else None
+        if serial is not None:
+            resources.callback(serial.close)
+        monitor = Monitor(model, is_coco, args.every, args.tracker, serial)
+        monitor.birds.tiles = args.tiles
+        align = Stabilizer() if args.stabilize else None
+        dashboard = None
+        if not args.headless:
+            dashboard = Dashboard(calibrated, args.ui_scale, live=is_live)
+            cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+            resources.callback(cv2.destroyAllWindows)
+            cv2.resizeWindow(WINDOW_NAME, dashboard.width, dashboard.height)
+
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow(CSV_COLUMNS)
+
+        mode = f"YOLO/{args.every} + {args.tracker}"
+        frame_num = 0
+        loop_fps = 0.0
+        start_time = time.perf_counter()
+        next_frame_time = start_time
+
         while True:
             loop_start = time.perf_counter()
 
@@ -178,15 +192,6 @@ def process_video(args) -> None:
 
             if args.max_frames and frame_num >= args.max_frames:
                 break
-
-
-    finally:
-        cap.release()
-        csv_file.close()
-        if serial is not None:
-            serial.close()
-        if dashboard is not None:
-            cv2.destroyAllWindows()
 
     print(f"{frame_num} frames, {monitor.switch.events} curtail events. Telemetry saved to {csv_path}")
 

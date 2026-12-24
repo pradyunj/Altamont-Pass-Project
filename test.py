@@ -485,6 +485,62 @@ class GridTests(unittest.TestCase):
             self.assertTrue(0 <= result['gain_95pct_pp'][0] <= result['gain_pp'])
 
 
+class TelemetryFileTests(unittest.TestCase):
+    def test_existing_log_stops_before_opening_the_video(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import main
+
+        with TemporaryDirectory() as tmp, patch("main.available_trackers", return_value=["MIL"]), \
+                patch("main.open_video") as capture:
+            log = Path(tmp) / "flight.csv"
+            log.write_bytes(b"keep me")
+            with self.assertRaisesRegex(SystemExit, "Log already exists"):
+                main.process_video(Mock(tracker="MIL", log=log))
+            capture.assert_not_called()
+            self.assertEqual(log.read_bytes(), b"keep me")
+
+    def test_two_runs_cannot_claim_the_same_log(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import main
+
+        with TemporaryDirectory() as tmp, patch("main.available_trackers", return_value=["MIL"]), \
+                patch("main.open_video") as capture, patch("main.FrameClock"), \
+                patch("main.load_model") as load, patch("main.Monitor") as monitor:
+            log = Path(tmp) / "flight.csv"
+            args = Mock(tracker="MIL", log=log, source="flight.mp4", turbine=None,
+                        pick_turbine=False, model="detector.pt", serial=None)
+
+            def first_run(_):
+                log.write_text("first recording")
+                return Mock(), False
+
+            load.side_effect = first_run
+            with self.assertRaisesRegex(SystemExit, "Log already exists"):
+                main.process_video(args)
+            capture.return_value.release.assert_called_once()
+            monitor.assert_not_called()
+            self.assertEqual(log.read_text(), "first recording")
+
+    def test_fresh_log_closes_on_end_of_file(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import main
+
+        with TemporaryDirectory() as tmp, patch("main.available_trackers", return_value=["MIL"]), \
+                patch("main.open_video") as capture, patch("main.FrameClock"), \
+                patch("main.load_model", return_value=(Mock(), False)), patch("main.Monitor"), \
+                patch("builtins.print"):
+            log = Path(tmp) / "new" / "flight.csv"
+            args = Mock(tracker="MIL", log=log, source="flight.mp4", turbine=None,
+                        pick_turbine=False, headless=True, serial=None, stabilize=False)
+            capture.return_value.read.return_value = False, None
+            main.process_video(args)
+            self.assertEqual(log.read_text().strip().split(","), main.CSV_COLUMNS)
+            capture.return_value.release.assert_called_once()
+
+
 class DisplayGeometryTests(unittest.TestCase):
     def test_fitted_image_bounds_and_native_fast_path(self):
         from backend import resize_frame

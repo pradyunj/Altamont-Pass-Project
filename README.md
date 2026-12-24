@@ -29,6 +29,10 @@ again. The three values passed to `--turbine` use the fitted frame's
 coordinates. Use a fixed view and a front-facing rotor for this circular
 approximation. The display shows a 2D projection and a simulated response.
 
+Each video run creates a timestamped telemetry CSV under `output/`.
+Pass `--log output/flight-01.csv` to name it yourself. If a file already
+uses that name, the run stops and leaves the original recording intact.
+
 ### Controls
 - **H** — switch view (overlay, terrain, camera)
 - **Space** — pause / resume
