@@ -1,19 +1,17 @@
 import argparse
 import csv
+import math
 import os
 import sys
-import math
-from contextlib import ExitStack
-from types import SimpleNamespace
 import time
+from contextlib import ExitStack
 from datetime import datetime
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 import config
-from frontend import Dashboard
-from model import Stabilizer, available_trackers, load_model
 from backend import (
     CSV_COLUMNS,
     CurtailSwitch,
@@ -26,8 +24,10 @@ from backend import (
     open_video,
     resize_frame,
 )
+from frontend import Dashboard
+from model import Stabilizer, available_trackers, load_model
 
-results_dir = "output"
+RESULTS_DIR = "output"
 WINDOW_NAME = "Altamont Pass"
 
 
@@ -52,7 +52,7 @@ def get_args():
 def pick_turbine(frame):
     clicks = []
 
-    def on_click(event, x, y, flags, param):
+    def on_click(event, x, y, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN and len(clicks) < 2:
             clicks.append((x, y))
 
@@ -71,7 +71,7 @@ def pick_turbine(frame):
     if len(clicks) < 2:
         return None
     (hx, hy), (tx, ty) = clicks
-    return hx, hy, int(((tx - hx) ** 2 + (ty - hy) ** 2) ** 0.5)
+    return hx, hy, int(math.hypot(tx - hx, ty - hy))
 
 
 def set_turbine(args, cap) -> bool:
@@ -90,17 +90,19 @@ def set_turbine(args, cap) -> bool:
     return True
 
 
-def display(ui, image, wait):
+def display(ui, image, wait: int) -> bool:
     cv2.imshow(WINDOW_NAME, image)
-    key = cv2.waitKey(wait) & 255
+    key = cv2.waitKey(wait) & 0xFF
     if key == 32:
         paused = image.copy()
         cv2.rectangle(paused, (18, 10), (360, 80), (12, 8, 3), -1)
-        cv2.putText(paused, "Paused   /   Space to resume", (35, 53),
-                    cv2.FONT_HERSHEY_SIMPLEX, .66, (93, 187, 255), 1, cv2.LINE_AA)
+        cv2.putText(
+            paused, "Paused   /   Space to resume", (35, 53),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.66, (93, 187, 255), 1, cv2.LINE_AA,
+        )
         cv2.imshow(WINDOW_NAME, paused)
         while True:
-            key = cv2.waitKey(50) & 255
+            key = cv2.waitKey(50) & 0xFF
             if key in (27, ord("q"), 32) or cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
     ui.key(key)
@@ -113,7 +115,7 @@ def process_video(args) -> None:
         return
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    csv_path = args.log or os.path.join(results_dir, f"{timestamp}_telemetry.csv")
+    csv_path = args.log or os.path.join(RESULTS_DIR, f"{timestamp}_telemetry.csv")
     conflict = f"Log already exists. Choose a new --log path. Kept {csv_path}"
     if os.path.lexists(csv_path):
         raise SystemExit(conflict)
@@ -122,23 +124,24 @@ def process_video(args) -> None:
         cap = open_video(args.source)
         if cap is None:
             return
-
         resources.callback(cap.release)
+
         is_live = args.source == "webcam" or args.source.isdigit()
         clock = FrameClock(cap, is_live)
-
         calibrated = set_turbine(args, cap)
         model, is_coco = load_model(args.model)
+
         os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
-        # Keep the exclusive create even after the early check. Another run
-        # may have claimed this name while we were loading the detector.
+        # Exclusive create guards against another process claiming csv_path during model load.
         try:
             csv_file = resources.enter_context(open(csv_path, "x", newline=""))
         except FileExistsError:
             raise SystemExit(conflict) from None
+
         serial = SerialLink(args.serial) if args.serial else None
         if serial is not None:
             resources.callback(serial.close)
+
         monitor = Monitor(model, is_coco, args.every, args.tracker, serial)
         monitor.birds.tiles = args.tiles
         align = Stabilizer() if args.stabilize else None
@@ -155,12 +158,10 @@ def process_video(args) -> None:
         mode = f"YOLO/{args.every} + {args.tracker}"
         frame_num = 0
         loop_fps = 0.0
-        start_time = time.perf_counter()
-        next_frame_time = start_time
+        next_frame_time = time.perf_counter()
 
         while True:
             loop_start = time.perf_counter()
-
             ret, frame = cap.read()
             if not ret:
                 break
@@ -173,21 +174,19 @@ def process_video(args) -> None:
             monitor.birds.source = frame
             frame = resize_frame(frame)
             monitor.step(frame, dt)
-            process_ms = (time.perf_counter() - step_start) * 1000
-
-            time_s = clock.elapsed
-            csv_writer.writerow(monitor.csv_row(frame_num, time_s, process_ms))
+            process_ms = (time.perf_counter() - step_start) * 1000.0
+            csv_writer.writerow(monitor.csv_row(frame_num, clock.elapsed, process_ms))
 
             if dashboard is not None:
                 image = dashboard.draw(frame, loop_fps, mode, monitor, dt)
                 next_frame_time += dt
-                wait_ms = 1 if is_live else max(1, int((next_frame_time - time.perf_counter()) * 1000))
+                wait_ms = 1 if is_live else max(1, int((next_frame_time - time.perf_counter()) * 1000.0))
                 if not display(dashboard, image, wait_ms):
                     break
                 next_frame_time = max(next_frame_time, time.perf_counter() - dt)
 
             loop_time = time.perf_counter() - loop_start
-            current_fps = 1 / loop_time if loop_time > 0 else 0
+            current_fps = 1.0 / loop_time if loop_time > 0 else 0.0
             loop_fps = current_fps if frame_num == 1 else 0.9 * loop_fps + 0.1 * current_fps
 
             if args.max_frames and frame_num >= args.max_frames:
@@ -196,23 +195,28 @@ def process_video(args) -> None:
     print(f"{frame_num} frames, {monitor.switch.events} curtail events. Telemetry saved to {csv_path}")
 
 
-def demo_frames(scale=1):
-    """Feed synthetic observations through the same path and rotor simulation."""
+def demo_frames(scale: int = 1):
     ui = Dashboard(scale=scale)
     ui.layer = 1
     frame = np.zeros((720, 1280, 3), np.uint8)
-    scene = SimpleNamespace(visible={}, paths={n: FlightPath() for n in (1, 2, 3)},
-                            turbine=Turbine(), switch=CurtailSwitch())
-    dt = 1 / 30
+    scene = SimpleNamespace(
+        visible={},
+        paths={n: FlightPath() for n in (1, 2, 3)},
+        turbine=Turbine(),
+        switch=CurtailSwitch(),
+    )
+    dt = 1.0 / 30.0
     i = 0
     while True:
-        u = i / 360 + .22
-        coords = [(542 + 436*math.sin(u-1.88), 300+105*math.cos(3*u)),
-                  (600+385*math.sin(1.6*u), 210+90*math.sin(4*u)),
-                  (405+145*math.cos(5*u), 500+119*math.sin(5*u))]
+        u = i / 360.0 + 0.22
+        coords = [
+            (542 + 436 * math.sin(u - 1.88), 300 + 105 * math.cos(3 * u)),
+            (600 + 385 * math.sin(1.6 * u), 210 + 90 * math.sin(4 * u)),
+            (405 + 145 * math.cos(5 * u), 500 + 119 * math.sin(5 * u)),
+        ]
         for n, (x, y) in enumerate(coords, 1):
-            bird = dict(confirmed=True, name="Raptor" if n == 1 else "Bird", conf=1)
-            scene.visible[n] = bird, scene.paths[n].update(x, y, dt)
+            bird = {"confirmed": True, "name": "Raptor" if n == 1 else "Bird", "conf": 1.0}
+            scene.visible[n] = (bird, scene.paths[n].update(x, y, dt))
         scene.target, scene.flight = scene.visible[1]
         scene.threat_ids = [1] if is_threat(True, scene.flight) else []
         scene.curtailing = scene.switch.update(bool(scene.threat_ids), dt)
@@ -222,15 +226,15 @@ def demo_frames(scale=1):
             ui.observe(scene.visible, dt)
             ui.history.append(scene.turbine.rpm)
         else:
-            yield ui, ui.draw(frame, 30, "DEMO  /  Synthetic tracks", scene, dt)
+            yield ui, ui.draw(frame, 30.0, "DEMO  /  Synthetic tracks", scene, dt)
         i += 1
 
 
 def demo(args):
     if args.headless:
         _, image = next(demo_frames(args.ui_scale))
-        os.makedirs(results_dir, exist_ok=True)
-        path = os.path.join(results_dir, "demo.png")
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        path = os.path.join(RESULTS_DIR, "demo.png")
         if not cv2.imwrite(path, image):
             raise OSError(path)
         print(f"Saved {path}")
