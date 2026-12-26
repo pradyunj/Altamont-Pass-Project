@@ -860,6 +860,69 @@ def read_sample(path: Path):
     return mask, boxes
 
 
+def replay_crops(folder: Path, weights: Path, stride: int = 1) -> dict:
+    """Score the marginal value of a second crop on identical development frames."""
+    from itertools import groupby
+    if stride < 1:
+        raise ValueError("Expected a positive stride")
+    digest = hashlib.sha256(weights.read_bytes()).hexdigest()
+    detector, coco = _load_detector(weights)
+
+    def detect(image):
+        return find_birds(detector, coco, image)
+
+    methods = ("full", "compact", "selective")
+    breakdown = {key: {} for key in methods}
+    calls = dict.fromkeys(methods, 0)
+    rows = []
+    frames = 0
+    for clip, samples in groupby(annotations(folder, stride), key=lambda item: item[0]):
+        video = folder / (clip + ".mp4")
+        if not video.is_file():
+            raise FileNotFoundError(video)
+        cap = cv2.VideoCapture(str(video.resolve()))
+        counts = {key: np.zeros(3, dtype=int) for key in methods}
+        pos = -1
+        try:
+            for _, index, mask, boxes in samples:
+                while pos < index:
+                    if not cap.grab():
+                        raise ValueError("Clip ends before its annotations")
+                    pos += 1
+                ok, image = cap.retrieve()
+                if not ok or image.shape[:2] != mask.shape:
+                    raise ValueError("Frame and mask must match")
+                windows = single_window(mask, second=True)
+                full = detect(image)
+                # Cache raw predictions so NMS always sees the original candidates.
+                raw = [detect(image[t:b, l:r]) for l, t, r, b in windows]
+                for n, key in enumerate(methods):
+                    crops = windows[:n]
+                    cached = iter(raw)
+                    birds = crop_predictions(image, full, crops, lambda _: next(cached))
+                    if n == 0:
+                        baseline = unmatched_labels(birds, boxes)
+                    result = match_boxes(birds, boxes, crops, baseline=baseline,
+                                         breakdown=breakdown[key] if n else None)
+                    counts[key] += result[:3]
+                    calls[key] += len(crops)
+                frames += 1
+        finally:
+            cap.release()
+        rows.append(counts)
+    if not rows:
+        raise ValueError("No sampled frames")
+    report = dict(clips=len(rows), frames=frames, stride=stride, sha256=digest,
+                  confidence=config.CONFIDENCE_THRESHOLD if coco else config.DETECTOR_CONFIDENCE,
+                  selective_vs_compact=paired_clip_gain(rows, "selective", "compact"))
+    for key in methods:
+        tp, fp, fn = map(int, sum(row[key] for row in rows))
+        report[key] = dict(tp=tp, fp=fp, fn=fn, extra_calls=calls[key])
+        if key != "full":
+            report[key]["full_vs_merged"] = breakdown[key]
+    return report
+
+
 def compare_crops(folder: Path) -> dict:
     clips = {}
     calls = frames = 0
@@ -1485,6 +1548,36 @@ class DisplayGeometryTests(unittest.TestCase):
 
 
 class CropTests(unittest.TestCase):
+    def test_selective_replay_shares_predictions_and_counts_empty_frames(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            weights = folder / "mock.pt"
+            weights.write_bytes(b"mock")
+            (folder / "sample.mp4").touch()
+            mask = np.zeros((360, 960), np.uint8)
+            mask[170:190, 150:170] = 255
+            mask[170:189, 791:810] = 255
+            windows = single_window(mask, second=True)
+            x, y = windows[1][:2]
+            for i in range(3):
+                cv2.imwrite(str(folder / f"sample_{i}.png"), mask)
+                (folder / f"sample_{i}.txt").write_text(
+                    f"{x+10} {y+10} {x+20} {y+20}" if i == 0 else "")
+            cap = Mock()
+            cap.retrieve.return_value = True, np.zeros((*mask.shape, 3), np.uint8)
+            hit = dict(bbox=(10, 10, 10, 10), conf=.9)
+            with patch.object(cv2, "VideoCapture", return_value=cap), \
+                 patch(__name__ + "._load_detector", return_value=(None, False)), \
+                 patch(__name__ + ".find_birds", side_effect=[[], [], [hit]] * 2):
+                result = replay_crops(folder, weights, stride=2)
+            self.assertEqual(result["compact"]["fn"], 1)
+            self.assertEqual(result["selective"]["tp"], 1)
+            self.assertEqual(result["selective_vs_compact"]["extra_unmatched"], 1)
+            self.assertEqual(result["selective_vs_compact"]["recall_gain_pp"], 100)
+            self.assertEqual(cap.grab.call_count, 3)
+            cap.release.assert_called_once()
+
+
     def setUp(self):
         self.mask = np.zeros((720, 1280), np.uint8)
 
@@ -1721,9 +1814,12 @@ def run_cli():
     parser.add_argument("--early", action="store_true", help="allow three-point forecasts after three observations")
     parser.add_argument("--track", type=int)
     parser.add_argument("--weights", type=Path)
+    parser.add_argument("--stride", type=int, help="sample every Nth labeled frame per clip")
     parser.add_argument("--required-lead", type=float)
     args = parser.parse_args()
 
+    if args.stride is not None and not (args.crops and args.weights and args.stride > 0):
+        parser.error("--stride needs --crops and --weights and must be positive")
     if args.paced:
         if not args.weights:
             parser.error("--paced requires --weights")
@@ -1746,7 +1842,10 @@ def run_cli():
         return
 
     if args.crops:
-        print(json.dumps(compare_crops(args.crops), indent=2))
+        with contextlib.redirect_stdout(sys.stderr):
+            result = (replay_crops(args.crops, args.weights, args.stride or 1)
+                      if args.weights else compare_crops(args.crops))
+        print(json.dumps(result, indent=2))
         return
 
     if not args.log:
