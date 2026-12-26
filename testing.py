@@ -25,7 +25,8 @@ import main
 from main import CurtailSwitch, Turbine, compute_tortuosity, resize_frame, risk_score, time_to_collision
 from model import analysis_rect, find_birds, motion_roi_birds, motion_windows, suppress_overlapping, tiled_birds
 
-PACED_MODES = ("hybrid", "overlap", "fast-start", "weak")
+PACED_MODES = ("hybrid", "overlap", "fast-start", "weak", "both-stages")
+MOTION_MODES = ("linear5", "linear3", "decay", "auto")
 ASSOCIATION_MODES = ("base", "hybrid", "overlap")
 
 
@@ -75,24 +76,26 @@ def paced_replay(cap, count: int, fps: float, policy: str, process, *, clock=tim
     return outputs, lag_ms
 
 
-def paced_tracker(association: str):
-    if association == "fast-start":
-        return ReplayAssociation("hybrid", start_radius=100)
-    if association == "weak":
-        return ReplayAssociation("hybrid", weak_floor=0.05)
+def paced_tracker(association: str, **options):
     if association not in PACED_MODES:
         raise ValueError(f"Unknown association mode: {association}")
-    return ReplayAssociation(association)
+    if association in ("fast-start", "both-stages"):
+        options["start_radius"] = 100
+    if association in ("weak", "both-stages"):
+        options["weak_floor"] = .05
+    mode = "overlap" if association == "overlap" else "hybrid"
+    return ReplayAssociation(mode, **options)
 
 
 def paced_video(video: Path, weights: Path, *, policy: str = "latest", size: int = 832,
-                frames: int = 125, association: str = "hybrid") -> dict:
+                frames: int = 125, association: str = "hybrid", motion="linear5",
+                horizon=5, confirm_two=False, early=False) -> dict:
     if not video.is_file() or video.suffix.lower() not in (".mp4", ".mov", ".avi"):
         raise ValueError("Expected a local MP4, MOV, or AVI file")
     if type(frames) is not int or frames < 1 or size not in (320, 512, 640, 832):
         raise ValueError("Expected a positive frame limit and supported detector size")
 
-    tracker = paced_tracker(association)
+    tracker = paced_tracker(association, motion=motion, horizon=horizon, confirm_two=confirm_two, early=early)
     detector, _ = _load_detector(weights, single_only=True)
     threshold = tracker.weak_floor or config.DETECTOR_CONFIDENCE
 
@@ -121,14 +124,16 @@ def paced_video(video: Path, weights: Path, *, policy: str = "latest", size: int
             item = {"id": bird["track_id"], "xywh": [int(v) for v in bird["bbox"]], "confidence": bird["conf"]}
             if "forecast" in bird:
                 item["forecast_xy"] = bird["forecast"].tolist()
-                item["remaining_ms"] = 5000.0 / fps - lag[index]
+                item["observations"] = bird["observations"]
+                item["remaining_ms"] = 1000.0 * horizon / fps - lag[index]
             tracks.append(item)
         timeline.append({"frame": index, "lag_ms": lag[index], "tracks": tracks})
 
     return {
         "fps": fps, "width": first.shape[1], "height": first.shape[0],
         "frames": count, "processed": len(outputs), "policy": policy,
-        "size": size, "forecast_frames": 5, "confidence": threshold,
+        "size": size, "forecast_frames": horizon, "confidence": threshold,
+        "motion": motion, "confirm_two": confirm_two, "early": early,
         "association": association, "new_track_confidence": config.DETECTOR_CONFIDENCE,
         "start_radius_px": tracker.start_radius,
         "weights_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
@@ -392,15 +397,25 @@ def crop_predictions(image, full, windows, detect) -> list:
     return model.suppress_overlapping(candidates)
 
 
-def unmatched_labels(birds, boxes) -> set:
-    remaining = {i: (x, y, u - x, v - y) for i, (x, y, u, v) in enumerate(boxes)}
+def _assign(birds, labels):
+    """Greedy matching for xywh labels keyed by index or identity. One prediction per label."""
+    remaining = dict(labels)
+    assigned, extras = {}, []
     for bird in sorted(birds, key=lambda b: -b["conf"]):
-        if not remaining:
-            break
-        best = max(remaining, key=lambda i: model.compute_iou(bird["bbox"], remaining[i]))
-        if model.compute_iou(bird["bbox"], remaining[best]) >= 0.5:
+        overlaps = {i: model.compute_iou(bird["bbox"], box) for i, box in remaining.items()}
+        if overlaps and max(overlaps.values()) >= 0.5:
+            best = max(overlaps, key=overlaps.get)
+            assigned[best] = bird
             del remaining[best]
-    return set(remaining)
+        else:
+            extras.append(bird)
+    return assigned, extras
+
+
+def unmatched_labels(birds, boxes) -> set:
+    labels = {i: (x, y, u - x, v - y) for i, (x, y, u, v) in enumerate(boxes)}
+    assigned, _ = _assign(birds, labels)
+    return labels.keys() - assigned.keys()
 
 
 def match_boxes(birds, boxes, windows=None, sizes=None, *, baseline=None, breakdown=None):
@@ -558,8 +573,34 @@ def bird_crop(shape, boxes, rng, *, side=None):
     return None
 
 
+def motion_endpoint(history, fps, horizon, motion):
+    """Extrapolate a fitted intercept and velocity using actual sample times."""
+    if type(horizon) is not int or horizon < 1 or not math.isfinite(fps) or fps <= 0 or motion not in MOTION_MODES:
+        raise ValueError("Invalid motion model, frame rate or horizon")
+    seconds = horizon / fps
+    if motion == "auto":
+        motion = "linear3" if seconds <= .2 else "decay"
+    count = 3 if motion == "linear3" else 5
+    recent = list(history)[-count:]
+    if len(recent) != count or any(b[0] <= a[0] for a, b in zip(recent, recent[1:])):
+        raise ValueError("Expected enough observations with increasing times")
+    times = np.array([t for t, _ in recent])
+    fit, velocity = _linear_fit(times - times[-1], np.array([p for _, p in recent]))
+    if motion == "decay":
+        rate = math.log(2) / .25
+        seconds = -math.expm1(-rate * seconds) / rate
+    return fit + seconds * velocity, [round(t * fps) for t, _ in recent]
+
+
 class ReplayAssociation:
-    def __init__(self, mode: str = "hybrid", *, max_span_frames: int = 8, weak_floor=None, start_radius=None):
+    def __init__(self, mode: str = "hybrid", *, max_span_frames: int = 8, weak_floor=None, start_radius=None,
+                 motion="linear5", horizon=5, confirm_two=False, early=False):
+        if type(horizon) is not int or horizon < 1 or motion not in MOTION_MODES:
+            raise ValueError("Expected positive frame horizon and known motion model")
+        if early and motion not in ("linear3", "auto"):
+            raise ValueError("Early forecasts require a three-point line")
+        self.motion, self.horizon = motion, horizon
+        self.confirm_two, self.early = confirm_two, early
         if type(max_span_frames) is not int or max_span_frames < 4:
             raise ValueError("Five observations require max_span_frames >= 4")
         if mode not in ASSOCIATION_MODES:
@@ -577,8 +618,14 @@ class ReplayAssociation:
         self.weak_floor = weak_floor
         self.start_radius = start_radius
         self.last_strong, self.tracks, self.next_id = {}, {}, 1
+        self.last_index = -1
 
-    def update(self, birds: list, index: int, fps: float) -> list:
+    def update(self, birds: list, index: int, fps: float, *, associations=None) -> list:
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("Expected positive finite FPS")
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)) or index <= self.last_index:
+            raise ValueError("Expected increasing nonnegative frame indices")
+        self.last_index = index
         now = index / fps
         self.tracks = {i: t for i, t in self.tracks.items() if now - t.history[-1][0] <= config.LOST_TARGET_S + 1e-9}
         previous = list(self.tracks.values())
@@ -674,16 +721,28 @@ class ReplayAssociation:
                 self.last_strong[track.number] = index
             track.history.append((now, model.bbox_center(bird["bbox"])))
             track.target = bird
+            if associations is not None:
+                associations.append({**bird, "track_id": track.number})
+            # Retain the tentative observation for association, but never backfill a missed output.
+            if self.confirm_two and (len(track.history) < 2 or round(track.history[-2][0] * fps) != index - 1):
+                continue
             output = {**bird, "track_id": track.number}
-            if len(track.history) == 5 and now - track.history[0][0] <= self.max_span_frames / fps + 1e-9:
-                times = np.array([t for t, _ in track.history]) - now
-                fit, velocity = _linear_fit(times, np.array([p for _, p in track.history]))
-                output["forecast"] = fit + 5.0 / fps * velocity
+            short = self.motion == "linear3" or (self.motion == "auto" and self.horizon / fps <= .2)
+            needed = 3 if self.early and short else 5
+            if len(track.history) >= needed and now - track.history[-needed][0] <= self.max_span_frames / fps + 1e-9:
+                output["forecast"], output["observations"] = motion_endpoint(
+                    track.history, fps, self.horizon, self.motion
+                )
+                output["horizon"] = self.horizon
             visible.append(output)
         return visible
 
 
-def score_identities(labels: dict, outputs: dict, *, history_frames: int = 8, origins: list = None) -> dict:
+def score_identities(labels: dict, outputs: dict, *, history_frames: int = 8, origins: list = None,
+                     horizon: int = 5, associations=None) -> dict:
+    """Score visible detections. Optional pre-confirmation associations verify the actual fitted history."""
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("Expected a positive frame horizon")
     if type(history_frames) is not int or history_frames < 4:
         raise ValueError("Expected history_frames >= 4")
     truth = {}
@@ -696,6 +755,8 @@ def score_identities(labels: dict, outputs: dict, *, history_frames: int = 8, or
         truth[index] = boxes
 
     matched = transitions = switches = gaps = fragments = recoveries = eligible = unmatched = 0
+    predicted = total = tiny = tiny_hits = consistent = forecasts = 0
+    owners = {}
     errors, last, previous = [], {}, None
     for index, boxes in sorted(truth.items()):
         if previous is None or index != previous + 1:
@@ -706,16 +767,19 @@ def score_identities(labels: dict, outputs: dict, *, history_frames: int = 8, or
         if len({b["track_id"] for b in birds}) != len(birds):
             raise ValueError("Duplicate track_id in single frame")
 
-        remaining, assigned = boxes.copy(), {}
-        for bird in sorted(birds, key=lambda b: -b["conf"]):
-            overlaps = {k: model.compute_iou(bird["bbox"], box) for k, box in remaining.items()}
-            if overlaps and max(overlaps.values()) >= 0.5:
-                key = max(overlaps, key=overlaps.get)
-                assigned[key] = bird
-                del remaining[key]
-            elif "forecast" in bird:
-                unmatched += 1
-
+        if any("forecast" in b and b.get("horizon", 5) != horizon for b in birds):
+            raise ValueError("Forecast and scoring horizons differ")
+        assigned, extras = _assign(birds, boxes)
+        internal = assigned if associations is None else _assign(associations.get(index, []), boxes)[0]
+        for key, bird in internal.items():
+            owners[index, bird["track_id"]] = key
+        unmatched += sum("forecast" in b for b in extras)
+        forecasts += sum("forecast" in b for b in birds)
+        predicted += len(birds)
+        total += len(boxes)
+        small = {k for k, box in boxes.items() if max(box[2:]) < 32}
+        tiny += len(small)
+        tiny_hits += len(small & assigned.keys())
         matched += len(assigned)
         for key in boxes:
             if key not in assigned:
@@ -733,24 +797,34 @@ def score_identities(labels: dict, outputs: dict, *, history_frames: int = 8, or
             last[key] = (index, track)
 
         for key, box in boxes.items():
-            if not all(key in truth.get(t, {}) for t in range(index - history_frames, index + 6)):
+            if not all(key in truth.get(t, {}) for t in range(index - history_frames, index + horizon + 1)):
                 continue
             eligible += 1
             bird = assigned.get(key, {})
-            target = model.bbox_center(truth[index + 5][key])
+            target = model.bbox_center(truth[index + horizon][key])
             error = None
+            coherent = False
             if "forecast" in bird:
                 error = math.dist(bird["forecast"], target)
                 errors.append(error)
+                observations = bird.get("observations", [])
+                coherent = bool(observations) and all(
+                    owners.get((t, bird["track_id"])) == key for t in observations
+                )
+                consistent += int(coherent)
             if origins is not None:
                 origins.append({
                     "frame": index, "identity": key, "side": max(box[2:]),
+                    "consistent": coherent,
                     "displacement": math.dist(model.bbox_center(box), target),
                     "error": error,
                     "stationary_error": None if error is None else math.dist(model.bbox_center(bird["bbox"]), target),
                 })
 
     return {
+        "labels": total, "predicted": predicted, "tiny": tiny, "tiny_hits": tiny_hits,
+        "precision": matched / predicted if predicted else None, "recall": matched / total if total else None,
+        "forecasts": forecasts, "consistent": consistent,
         "matched": matched, "transitions": transitions, "switches": switches,
         "gaps": gaps, "fragments": fragments, "post_gap_matches": fragments,
         "same_id_recoveries": recoveries, "eligible": eligible, "supported": len(errors),
@@ -946,6 +1020,68 @@ class GroupTests(unittest.TestCase):
                 grouped_split(train, dev, links)
 
 
+class MotionReplayTests(unittest.TestCase):
+    @staticmethod
+    def bird(x, score=.8):
+        return {"bbox": (x, 5, 10, 10), "conf": score}
+
+    def test_short_line_uses_times_and_latest_three_points(self):
+        replay = paced_tracker("fast-start", motion="auto", horizon=6)
+        for i in (0, 1, 2, 5, 6):
+            b = replay.update([self.bird(2*i + (2 if i < 2 else 0))], i, 30)[0]
+            if i < 6:
+                self.assertNotIn("forecast", b)
+        self.assertEqual(b["observations"], [2, 5, 6])
+        np.testing.assert_allclose(b["forecast"], [29, 10])
+
+    def test_decay_auto_and_horizon_mismatch(self):
+        tracker = paced_tracker("both-stages", motion="auto", horizon=25, early=True)
+        labels = {i: [(1, 3*i, 5, 3*i + 10, 15)] for i in range(34)}
+        out = {i: tracker.update([self.bird(3*i)], i, 25) for i in range(9)}
+        self.assertNotIn("forecast", out[3][0])
+        expected = 29 + 75 * (1 - 2**-4) * .25 / math.log(2)
+        np.testing.assert_allclose(out[8][0]["forecast"], [expected, 10])
+        with self.assertRaises(ValueError):
+            score_identities(labels, out)
+        result = score_identities(labels, out, horizon=25)
+        self.assertEqual((result["eligible"], result["supported"]), (1, 1))
+        self.assertAlmostEqual(result["errors"][0], 104 - expected)
+        labels[25] = []
+        self.assertEqual(score_identities(labels, out, horizon=25)["eligible"], 0)
+
+    def test_fast_start_then_weak_then_confirmation_reset(self):
+        tr = paced_tracker("both-stages", motion="linear3", early=True, confirm_two=True)
+        self.assertEqual(tr.update([self.bird(1)], 0, 25), [])
+        self.assertEqual(tr.update([self.bird(41)], 1, 25)[0]["track_id"], 1)
+        b = tr.update([self.bird(81, .1), self.bird(500, .1)], 2, 25)
+        self.assertEqual(len(b), 1)
+        self.assertEqual(b[0]["track_id"], 1)
+        np.testing.assert_allclose(b[0]["forecast"], [286, 10])
+        self.assertEqual(tr.update([self.bird(161)], 4, 25), [])
+        self.assertEqual(tr.update([self.bird(201)], 5, 25)[0]["track_id"], 1)
+        self.assertEqual(tr.next_id, 2)
+
+    def test_reject_invalid_replay_options(self):
+        for options in (dict(horizon=0), dict(horizon=True), dict(motion="bad"), dict(early=True)):
+            with self.assertRaises(ValueError):
+                paced_tracker("hybrid", **options)
+        with self.assertRaises(ValueError):
+            paced_tracker("hybrid").update([], 3, math.inf)
+
+    def test_no_repeated_frames_and_fixed_length_fit(self):
+        track = paced_tracker("fast-start", confirm_two=True)
+        track.update([self.bird(0)], 0, 25)
+        with self.assertRaises(ValueError):
+            track.update([self.bird(1)], 0, 25)
+        history = [(i / 25, (i, 2*i)) for i in range(7)]
+        pos, used = motion_endpoint(history, 25, 5, "linear5")
+        np.testing.assert_allclose(pos, [11, 22])
+        self.assertEqual(used, [2, 3, 4, 5, 6])
+        for invalid in ([], history[:4], history[:4] + [history[3]]):
+            with self.assertRaises(ValueError):
+                motion_endpoint(invalid, 25, 5, "decay")
+
+
 class KinematicsTests(unittest.TestCase):
     def test_tortuosity_distinguishes_straight_and_looping_paths(self):
         straight = [(i * 10.0, 20.0) for i in range(8)]
@@ -1035,6 +1171,27 @@ class SingleWindowTests(unittest.TestCase):
 
 
 class IdentityTests(unittest.TestCase):
+    def test_score_preconfirmation_and_mixed_identity_observations(self):
+        labels = {i: [(1, 0, 0, 10, 10)] for i in range(14)}
+        tracker = paced_tracker("both-stages", motion="auto", early=True, confirm_two=True)
+        outputs, internal = {}, {}
+        for i in range(6, 9):
+            internal[i] = []
+            outputs[i] = tracker.update([{"bbox": (0, 0, 10, 10), "conf": .95}], i, 25,
+                                        associations=internal[i])
+        self.assertEqual(outputs[6], [])
+        self.assertEqual(len(internal[6]), 1)
+        s = score_identities(labels, outputs, associations=internal)
+        self.assertEqual((s["predicted"], s["matched"], s["tiny_hits"], s["tiny"]), (2, 2, 2, 14))
+        self.assertEqual((s["precision"], s["recall"], s["consistent"]), (1, 2 / 14, 1))
+        self.assertEqual(score_identities(labels, outputs)["consistent"], 0)
+        labels[6].append((2, 30, 0, 40, 10))
+        internal[6][0]["bbox"] = (30, 0, 10, 10)
+        mixed = score_identities(labels, outputs, associations=internal)
+        self.assertEqual((mixed["supported"], mixed["consistent"]), (1, 0))
+        self.assertAlmostEqual(mixed["errors"][0], 0.0)
+        self.assertIsNone(score_identities({}, {})["precision"])
+
     @staticmethod
     def bird(track, x=0, **extra):
         return {"track_id": track, "bbox": (x, 0, 10, 10), "conf": 0.9, **extra}
@@ -1403,6 +1560,12 @@ class PacedReplayTests(unittest.TestCase):
                     patch("model.load_model", return_value=(detector, False)), \
                     patch("model.find_birds", return_value=[bird]), patch.object(sys.modules[__name__], "paced_replay", play):
                 result = paced_video(path, weights)
+                filtered = paced_video(path, weights, motion="auto", association="both-stages",
+                                       early=True, confirm_two=True)
+                self.assertEqual(filtered["confidence"], .05)
+                self.assertEqual(filtered["timeline"][0]["tracks"], [])
+                self.assertEqual(filtered["timeline"][2]["tracks"][0]["observations"], [0, 1, 2])
+                self.assertAlmostEqual(filtered["timeline"][2]["tracks"][0]["remaining_ms"], 100)
             timeline = json.loads(json.dumps(result))["timeline"]
             self.assertEqual(result["processed"], 6)
             self.assertNotIn("forecast_xy", timeline[3]["tracks"][0])
@@ -1551,6 +1714,11 @@ def run_cli():
     parser.add_argument("--size", type=int, choices=(320, 512, 640, 832))
     parser.add_argument("--frames", type=int)
     parser.add_argument("--association", choices=PACED_MODES)
+    parser.add_argument("--motion", choices=MOTION_MODES, default="linear5",
+                        help="auto uses a three-point line through 0.2 s and decaying speed beyond")
+    parser.add_argument("--horizon", type=int, default=5, help="forecast lead in video frames")
+    parser.add_argument("--confirm-two", action="store_true", help="require hits on two adjacent source frames")
+    parser.add_argument("--early", action="store_true", help="allow three-point forecasts after three observations")
     parser.add_argument("--track", type=int)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--required-lead", type=float)
@@ -1559,13 +1727,14 @@ def run_cli():
     if args.paced:
         if not args.weights:
             parser.error("--paced requires --weights")
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(0)
         with contextlib.redirect_stdout(sys.stderr):
             res = paced_video(
                 args.paced, args.weights,
                 policy=args.policy or "latest", size=args.size or 832,
                 frames=125 if args.frames is None else args.frames,
-                association=args.association or "hybrid",
+                association=args.association or "hybrid", motion=args.motion, horizon=args.horizon,
+                confirm_two=args.confirm_two, early=args.early,
             )
         print(json.dumps(res, allow_nan=False), flush=True)
         return
