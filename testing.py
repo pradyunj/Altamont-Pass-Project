@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+import random
 import sys
 import time
 from pathlib import Path
@@ -483,6 +484,80 @@ def paired_clip_gain(rows: list, method: str, baseline: str):
     }
 
 
+def grouped_split(training, development, groups):
+    """Keep whole connected camera groups together for frozen checkpoint evaluation.
+
+    A training clip cannot be unlearned. Quarantine every development clip
+    connected to a training clip, even through another development clip.
+    """
+    train, dev = set(training), set(development)
+    if not train or not dev or train & dev:
+        raise ValueError("Expected nonempty, disjoint clip lists")
+    parents = {clip: clip for clip in train | dev}
+
+    def root(x):
+        while parents[x] != x:
+            parents[x] = parents[parents[x]]
+            x = parents[x]
+        return x
+
+    for group in groups:
+        clips = sorted(set(group))
+        if not clips or not parents.keys() >= set(clips):
+            raise ValueError("Empty group or unknown clip")
+        for clip in clips[1:]:
+            a, b = root(clips[0]), root(clip)
+            parents[max(a, b)] = min(a, b)
+    membership = {c: root(c) for c in sorted(parents)}
+    exposed = {membership[c] for c in train}
+    held = {c for c in dev if membership[c] not in exposed}
+    return dict(train=sorted(train), validation=sorted(held), quarantine=sorted(dev - held), groups=membership)
+
+
+def training_recipe():
+    """Fresh stock YOLO11s run. The caller supplies isolated training and inner-validation lists."""
+    return dict(imgsz=832, epochs=50, patience=12, batch=8, seed=415, deterministic=True,
+                mosaic=.6, close_mosaic=10, hsv_h=.015, hsv_s=.45, hsv_v=.30,
+                scale=.45, translate=.10, fliplr=.5, flipud=0.0, mixup=0.0,
+                cache=False, workers=0, amp=False, single_cls=True)
+
+
+def bird_crop(shape, boxes, rng, *, side=None):
+    """Sample a native window around a tiny bird. Return xyxy window and all local xyxy labels.
+
+    Reject a cut through any annotated bird instead of losing labels or keeping partial objects.
+    Return None for frames without a suitable complete crop.
+    """
+    height, width = shape[:2]
+    if side is None:
+        side = rng.choice((320, 512))
+    if type(side) is not int or not 0 < side <= min(width, height):
+        raise ValueError("Crop must fit within the frame")
+    if any(not (0 <= x < u <= width and 0 <= y < v <= height) for x, y, u, v in boxes):
+        raise ValueError("Expected native xyxy boxes within the frame")
+    targets = [(x, y, u, v) for x, y, u, v in boxes if max(u - x, v - y) < min(32, side)]
+    if not targets:
+        return None
+    for _ in range(16):
+        x, y, u, v = rng.choice(targets)
+        lx, rx = max(0, math.ceil(u - side)), min(math.floor(x), width - side)
+        ly, ry = max(0, math.ceil(v - side)), min(math.floor(y), height - side)
+        if lx > rx or ly > ry:
+            continue
+        left, top = rng.randint(lx, rx), rng.randint(ly, ry)
+        right, bottom = left + side, top + side
+        local = []
+        for a, b, c, d in boxes:
+            if c <= left or a >= right or d <= top or b >= bottom:
+                continue
+            if a < left or b < top or c > right or d > bottom:
+                break
+            local.append((a - left, b - top, c - left, d - top))
+        else:
+            return (left, top, right, bottom), local
+    return None
+
+
 class ReplayAssociation:
     def __init__(self, mode: str = "hybrid", *, max_span_frames: int = 8, weak_floor=None, start_radius=None):
         if type(max_span_frames) is not int or max_span_frames < 4:
@@ -741,6 +816,134 @@ def compare_crops(folder: Path) -> dict:
         gains = 100.0 * delta[draws].sum(axis=1) / rows[draws, 0].sum(axis=1)
         result["gain_95pct_pp"] = np.percentile(gains, [2.5, 97.5]).tolist()
     return result
+
+
+def _reference_focal(pixels, distance_m, width, hfov_deg):
+    if not all(map(math.isfinite, (pixels, distance_m, width, hfov_deg))) or (
+        pixels < 0 or distance_m <= 0 or width <= 0 or not 0 < hfov_deg < 180
+    ):
+        raise ValueError("Expected a nonnegative error, positive depth and width, and HFOV in (0, 180)")
+    return width / (2 * math.tan(math.radians(hfov_deg) / 2))
+
+
+def pixel_error(pixels, distance_m, *, width=1280, hfov_deg=60):
+    """Illustrative pinhole conversion on a frontoparallel plane at an assumed depth."""
+    f = _reference_focal(pixels, distance_m, width, hfov_deg)
+    meters = distance_m * pixels / f
+    return dict(percent_width=100 * pixels / width, meters=meters, feet=meters / .3048, inches=meters / .0254)
+
+
+def stereo_error(pixels, baseline_m, distance_m, *, width=1280, hfov_deg=60):
+    """Simulate independent, fixed-length image errors in two rectified views.
+
+    Put the point on the central axis between cameras. Each camera observes
+    the point with an error of the given magnitude in a uniform direction.
+    Integrate over both angles. A disparity near zero has no finite mean
+    depth error under this model, so also report the valid-only median.
+    """
+    f = _reference_focal(pixels, distance_m, width, hfov_deg)
+    if not math.isfinite(baseline_m) or baseline_m <= 0:
+        raise ValueError("Baseline must be positive and finite")
+    disparity = f * baseline_m / distance_m
+    a = (np.arange(256) + .5) * (2 * np.pi / 256)
+    dx, dy = pixels * np.cos(a), pixels * np.sin(a)
+    d = disparity + dx[:, None] - dx
+    valid = d > 0
+    z = f * baseline_m / d[valid]
+    # Mean of the two principal-point offsets, in the midpoint camera frame.
+    x = (dx[:, None] + dx)[valid] * z / (2 * f)
+    y = (dy[:, None] + dy)[valid] * z / (2 * f)
+    error = np.sqrt(x**2 + y**2 + (z - distance_m)**2)
+    # The continuous angular distribution reaches the triangulation singularity.
+    avg = float(error.mean()) if disparity > 2 * pixels else None
+    med = float(np.median(error))
+    # First-order RMS about the true disparity, reliable only for small disparity perturbations.
+    rms = math.hypot(distance_m * pixels / (math.sqrt(2) * f), distance_m * pixels / disparity)
+    return dict(disparity_px=disparity, invalid_fraction=float((~valid).mean()),
+                linear_rms_m=rms, linear_rms_ft=rms / .3048,
+                mean_m=avg, mean_ft=None if avg is None else avg / .3048,
+                median_m=med, median_ft=med / .3048)
+
+
+class TrainingRecipeTests(unittest.TestCase):
+    def test_random_crop_is_repeatable_and_keeps_neighbor_labels(self):
+        boxes = [(0, 0, 8, 6), (90, 70, 130, 100), (1100, 550, 1180, 680)]
+        window, local = bird_crop((720, 1280), boxes, random.Random(5))
+        self.assertIn(window, [(0, 0, 320, 320), (0, 0, 512, 512)])
+        self.assertEqual(local, boxes[:2])
+        boxes = [(690, 400, 700, 410)]
+        result = bird_crop((720, 1280), boxes, random.Random(415))
+        self.assertEqual(result, bird_crop((720, 1280), boxes, random.Random(415)))
+        (x, y, u, v), [(a, b, c, d)] = result
+        self.assertEqual((a+x, b+y, c+x, d+y), boxes[0])
+        self.assertEqual(u-x, v-y)
+
+    def test_partial_neighbors_and_non_tiny_targets_are_rejected(self):
+        size = (720, 1280)
+        self.assertIsNone(bird_crop(size, [(0, 0, 32, 31)], random.Random(4)))
+        self.assertIsNone(bird_crop(size, [(0, 0, 8, 8), (300, 0, 350, 80)], random.Random(4), side=320))
+        with self.assertRaises(ValueError):
+            bird_crop(size, [(-1, 0, 8, 8)], random.Random(4))
+        with self.assertRaises(ValueError):
+            bird_crop(size, [], random.Random(4), side=721)
+        options = training_recipe()
+        self.assertLess(options["close_mosaic"], options["epochs"])
+        self.assertGreater(options["mosaic"], 0)
+        self.assertTrue(all(options[k] > 0 for k in ("scale", "hsv_h", "hsv_s", "hsv_v")))
+
+
+class GeometryErrorTests(unittest.TestCase):
+    def test_small_error_stereo_and_singularity(self):
+        # f = 50, nominal disparity = 10. Independent directions give disparity RMS = 0.1 px.
+        result = stereo_error(.1, 2, 10, width=100, hfov_deg=90)
+        self.assertAlmostEqual(result["linear_rms_m"], math.sqrt(.1**2 + .02**2/2))
+        self.assertEqual(result["invalid_fraction"], 0)
+        self.assertLess(result["mean_m"], result["linear_rms_m"])
+        edge = stereo_error(result["disparity_px"]/2, 2, 10, width=100, hfov_deg=90)
+        self.assertIsNone(edge["mean_m"])
+        self.assertGreater(edge["median_m"], 0)
+
+    def test_pixel_units_and_scale(self):
+        a = pixel_error(16, 100)
+        self.assertEqual(a["percent_width"], 1.25)
+        self.assertAlmostEqual(a["meters"], 2.5 / math.sqrt(3))
+        self.assertAlmostEqual(a["inches"], a["feet"] * 12)
+        self.assertAlmostEqual(pixel_error(16, 200)["meters"], 2 * a["meters"])
+        self.assertAlmostEqual(pixel_error(20, 10, width=100, hfov_deg=90)["meters"], 4)
+
+    def test_stereo_baseline_and_zero_disparity_limit(self):
+        self.assertAlmostEqual(stereo_error(0, 5, 100)["mean_m"], 0, places=10)
+        near = stereo_error(6.28, 10, 50)
+        far = stereo_error(6.28, 10, 150)
+        self.assertLess(near["mean_m"], far["mean_m"])
+        self.assertLess(near["mean_m"], stereo_error(6.28, 2, 50)["mean_m"])
+        self.assertAlmostEqual(near["mean_ft"] * .3048, near["mean_m"])
+        unstable = stereo_error(16, 2, 300)
+        self.assertIsNone(unstable["mean_m"])
+        self.assertGreater(unstable["invalid_fraction"], 0)
+        self.assertGreater(unstable["median_ft"], 0)
+        self.assertEqual(near, stereo_error(6.28, 10, 50))
+
+    def test_reject_invalid_camera_parameters(self):
+        for kw in (dict(width=0), dict(hfov_deg=0), dict(hfov_deg=180), dict(width=math.inf)):
+            with self.assertRaises(ValueError):
+                pixel_error(1, 10, **kw)
+        for args in ((-1, 2, 50), (math.nan, 2, 100), (1, 0, 5), (2, 5, -1)):
+            with self.assertRaises(ValueError):
+                stereo_error(*args)
+
+
+class GroupTests(unittest.TestCase):
+    def test_quarantine_includes_indirect_camera_links(self):
+        groups = [["a", "b"], ["c", "b"], ["f", "e"]]
+        split = grouped_split(["a"], ["b", "c", "e", "f"], groups)
+        self.assertEqual(split["quarantine"], ["b", "c"])
+        self.assertEqual(split["validation"], ["e", "f"])
+        self.assertEqual(split["groups"]["e"], split["groups"]["f"])
+        self.assertEqual(split, grouped_split(["a"], ["b", "c", "e", "f"], reversed(groups)))
+        for train, dev, links in [(["a"], ["a"], []), (["a"], ["b"], [["a", "unlisted"]])]:
+            with self.assertRaises(ValueError):
+                grouped_split(train, dev, links)
 
 
 class KinematicsTests(unittest.TestCase):
@@ -1029,7 +1232,7 @@ class ReplayTests(unittest.TestCase):
             folder = Path(tmp)
             for name in ("a_10", "a_2", "a_9", "b_3"):
                 (folder / f"{name}.png").touch()
-            with patch("testing.read_sample", return_value=(None, [])):
+            with patch.object(sys.modules[__name__], "read_sample", return_value=(None, [])):
                 selected = [(c, i) for c, i, _, _ in annotations(folder, 2)]
             self.assertEqual(selected, [("a", 2), ("a", 10), ("b", 3)])
 
@@ -1198,7 +1401,7 @@ class PacedReplayTests(unittest.TestCase):
 
             with patch.dict(sys.modules, torch=Mock()), patch("cv2.VideoCapture", return_value=cap), \
                     patch("model.load_model", return_value=(detector, False)), \
-                    patch("model.find_birds", return_value=[bird]), patch("testing.paced_replay", play):
+                    patch("model.find_birds", return_value=[bird]), patch.object(sys.modules[__name__], "paced_replay", play):
                 result = paced_video(path, weights)
             timeline = json.loads(json.dumps(result))["timeline"]
             self.assertEqual(result["processed"], 6)
