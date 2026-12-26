@@ -13,7 +13,6 @@ import numpy as np
 
 import config
 from model import BirdTracker, Stabilizer, analysis_rect, available_trackers, bbox_center, load_model
-from ui import Dashboard
 
 RESULTS_DIR = "output"
 WINDOW_NAME = "Altamont Pass"
@@ -372,23 +371,41 @@ def set_turbine(args, cap) -> bool:
     return True
 
 
-def display(ui, image, wait: int) -> bool:
+def display(image, wait: int) -> bool:
     cv2.imshow(WINDOW_NAME, image)
     key = cv2.waitKey(wait) & 0xFF
     if key == 32:
         paused = image.copy()
-        cv2.rectangle(paused, (18, 10), (360, 80), (12, 8, 3), -1)
-        cv2.putText(
-            paused, "Paused   /   Space to resume", (35, 53),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.66, (93, 187, 255), 1, cv2.LINE_AA,
-        )
+        cv2.putText(paused, "Paused (Space to resume)", (24, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
         cv2.imshow(WINDOW_NAME, paused)
         while True:
             key = cv2.waitKey(50) & 0xFF
             if key in (27, ord("q"), 32) or cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
-    ui.key(key)
     return key not in (27, ord("q")) and cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) >= 1
+
+
+def draw_overlay(frame, monitor, fps: float):
+    out = frame.copy()
+    color = (0, 0, 255) if monitor.threat_ids else ((0, 180, 255) if monitor.curtailing else (160, 200, 160))
+    cv2.circle(out, config.TURBINE_CENTER, config.ROTOR_RADIUS_PX, color, 2)
+    for tid, (bird, _) in monitor.visible.items():
+        if "bbox" not in bird:
+            continue
+        x, y, w, h = bird["bbox"]
+        box_col = (0, 180, 255) if bird is monitor.target else (220, 220, 220)
+        cv2.rectangle(out, (x, y), (x + w, y + h), box_col, 2)
+        cv2.putText(out, f"#{tid} {bird['name']}", (x, max(16, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_col, 1)
+    cv2.putText(
+        out,
+        f"{fps:.0f} FPS | RPM {monitor.turbine.rpm:.1f} | Pitch {monitor.turbine.pitch:.1f} deg",
+        (16, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (240, 240, 240),
+        2,
+    )
+    return out
 
 
 def process_video(args) -> None:
@@ -428,17 +445,14 @@ def process_video(args) -> None:
         monitor = Monitor(model, is_coco, args.every, args.tracker, serial)
         monitor.birds.tiles = args.tiles
         align = Stabilizer() if args.stabilize else None
-        dashboard = None
         if not args.headless:
-            dashboard = Dashboard(calibrated, args.ui_scale, live=is_live)
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
             window_open = True
-            cv2.resizeWindow(WINDOW_NAME, dashboard.width, dashboard.height)
+            cv2.resizeWindow(WINDOW_NAME, config.FRAME_WIDTH, config.FRAME_HEIGHT)
 
         csv_writer = csv.writer(csv_file)
         csv_writer.writerow(CSV_COLUMNS)
 
-        mode = f"YOLO/{args.every} + {args.tracker}"
         loop_fps = 0.0
         next_frame_time = time.perf_counter()
 
@@ -459,11 +473,11 @@ def process_video(args) -> None:
             process_ms = (time.perf_counter() - step_start) * 1000.0
             csv_writer.writerow(monitor.csv_row(frame_num, clock.elapsed, process_ms))
 
-            if dashboard is not None:
-                image = dashboard.draw(frame, loop_fps, mode, monitor, dt)
+            if not args.headless:
+                image = draw_overlay(frame, monitor, loop_fps)
                 next_frame_time += dt
                 wait_ms = 1 if is_live else max(1, int((next_frame_time - time.perf_counter()) * 1000.0))
-                if not display(dashboard, image, wait_ms):
+                if not display(image, wait_ms):
                     break
                 next_frame_time = max(next_frame_time, time.perf_counter() - dt)
 
@@ -486,10 +500,8 @@ def process_video(args) -> None:
     print(f"{frame_num} frames, {events} curtail events. Telemetry saved to {csv_path}")
 
 
-def demo_frames(scale: int = 1):
-    ui = Dashboard(scale=scale)
-    ui.layer = 1
-    frame = np.zeros((720, 1280, 3), np.uint8)
+def demo_frames():
+    frame = np.zeros((config.FRAME_HEIGHT, config.FRAME_WIDTH, 3), np.uint8)
     scene = SimpleNamespace(
         visible={},
         paths={n: FlightPath() for n in (1, 2, 3)},
@@ -506,24 +518,22 @@ def demo_frames(scale: int = 1):
             (405 + 145 * math.cos(5 * u), 500 + 119 * math.sin(5 * u)),
         ]
         for n, (x, y) in enumerate(coords, 1):
-            bird = {"confirmed": True, "name": "Raptor" if n == 1 else "Bird", "conf": 1.0}
+            cx, cy = int(x), int(y)
+            bird = {"confirmed": True, "name": "Raptor" if n == 1 else "Bird", "conf": 1.0, "bbox": (cx - 12, cy - 12, 24, 24)}
             scene.visible[n] = (bird, scene.paths[n].update(x, y, dt))
         scene.target, scene.flight = scene.visible[1]
         scene.threat_ids = [1] if is_threat(True, scene.flight) else []
         scene.curtailing = scene.switch.update(bool(scene.threat_ids), dt)
         scene.turbine.set_feathered(scene.curtailing)
         scene.turbine.step(dt)
-        if i < 360:
-            ui.observe(scene.visible, dt)
-            ui.history.append(scene.turbine.rpm)
-        else:
-            yield ui, ui.draw(frame, 30.0, "DEMO  /  Synthetic tracks", scene, dt)
+        if i >= 360:
+            yield draw_overlay(frame, scene, 30.0)
         i += 1
 
 
 def demo(args):
     if args.headless:
-        _, image = next(demo_frames(args.ui_scale))
+        image = next(demo_frames())
         os.makedirs(RESULTS_DIR, exist_ok=True)
         path = os.path.join(RESULTS_DIR, "demo.png")
         if not cv2.imwrite(path, image):
@@ -531,9 +541,9 @@ def demo(args):
         print(f"Saved {path}")
         return
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
-    cv2.resizeWindow(WINDOW_NAME, Dashboard.width, Dashboard.height)
-    for ui, image in demo_frames(args.ui_scale):
-        if not display(ui, image, 33):
+    cv2.resizeWindow(WINDOW_NAME, config.FRAME_WIDTH, config.FRAME_HEIGHT)
+    for image in demo_frames():
+        if not display(image, 33):
             break
     cv2.destroyAllWindows()
 

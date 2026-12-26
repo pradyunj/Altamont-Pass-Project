@@ -14,7 +14,6 @@ import config
 import main
 from main import CurtailSwitch, Turbine, compute_tortuosity, resize_frame, risk_score, time_to_collision
 from model import analysis_rect, find_birds, motion_roi_birds, motion_windows, suppress_overlapping, tiled_birds
-from ui import Dashboard, delivered_results, render_paced, replay_panel
 from research import (
     ASSOCIATION_MODES,
     ReplayAssociation,
@@ -421,15 +420,6 @@ class DisplayGeometryTests(unittest.TestCase):
         with patch("model.find_birds", return_value=[{**target, "bbox": (620, 460, 10, 10)}]):
             self.assertEqual(tiled_birds(None, False, src), [target])
 
-    def test_dashboard_brackets_stay_centered(self):
-        for scale in (1, 2):
-            view = Dashboard(scale=scale)
-            x, y, w, h = view._bracket_box((118, 93, 8, 10))
-            self.assertEqual((w, h), (36, 36))
-            np.testing.assert_allclose([x + w / 2, y + h / 2], view._to_view(122, 98))
-            cx, cy = view._to_view(640, 360)
-            self.assertAlmostEqual(view._to_view(890, 360)[0] - cx, view._to_view(640, 610)[1] - cy)
-
 
 class CropTests(unittest.TestCase):
     def setUp(self):
@@ -458,31 +448,6 @@ class CropTests(unittest.TestCase):
 
 
 class PacedReplayTests(unittest.TestCase):
-    def test_delivered_results_panel_and_render_guard(self):
-        sample = {"frame": 0, "lag_ms": 40, "tracks": [{"id": 1}]}
-        empty = {"frame": 2, "lag_ms": 41, "tracks": []}
-        late = {"frame": 6, "lag_ms": 200, "tracks": [{"id": 2}]}
-        replay = {"timeline": [sample, empty, late], "frames": 12, "fps": 25, "forecast_frames": 5}
-        self.assertEqual(list(delivered_results(replay)), [None] + [sample] * 3 + [empty] * 3 + [None] * 5)
-
-        a, b = {"frame": 0, "lag_ms": 42}, {"frame": 1, "lag_ms": 35}
-        self.assertEqual(list(delivered_results({"timeline": [a, b], "frames": 4, "fps": 25, "forecast_frames": 5})), [None, None, b, b])
-
-        track = {"id": 3, "xywh": [0, 5, 45, 32], "confidence": 0.86, "forecast_xy": [-14, 30]}
-        row = {"frame": 0, "lag_ms": 40, "tracks": [track]}
-        meta = {"fps": 25, "frames": 7, "forecast_frames": 5, "size": 640, "policy": "latest"}
-        image, history = np.zeros((96, 80, 3), np.uint8), {}
-        for i, visible in enumerate([None, row, row]):
-            self.assertEqual(replay_panel(image, meta, i, visible, history).shape, (900, 1600, 3))
-        self.assertEqual(len(history[3]), 1)
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "source.mp4"
-            path.write_bytes(b"unchanged")
-            with self.assertRaises(ValueError):
-                render_paced(path, {}, path)
-            self.assertEqual(path.read_bytes(), b"unchanged")
-
     def run_clock(self, policy, costs, grab_ms=0, retrieve_ms=0):
         now, events = 0.0, []
         cap = Mock()

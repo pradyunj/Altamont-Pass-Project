@@ -748,7 +748,6 @@ def main():
     parser.add_argument("--policy", choices=("fifo", "alternate", "latest"))
     parser.add_argument("--size", type=int, choices=(320, 512, 640, 832))
     parser.add_argument("--frames", type=int)
-    parser.add_argument("--render", type=Path)
     parser.add_argument("--association", choices=PACED_MODES)
     parser.add_argument("--track", type=int)
     parser.add_argument("--weights", type=Path)
@@ -758,8 +757,6 @@ def main():
     if args.paced:
         if not args.weights:
             parser.error("--paced requires --weights")
-        if args.render and (args.render.suffix.lower() != ".mp4" or args.render.exists() or not args.render.parent.is_dir()):
-            parser.error("--render requires a new .mp4 path in an existing directory")
         cv2.setNumThreads(1)
         with contextlib.redirect_stdout(sys.stderr):
             res = paced_video(
@@ -769,9 +766,6 @@ def main():
                 association=args.association or "hybrid",
             )
         print(json.dumps(res, allow_nan=False), flush=True)
-        if args.render:
-            from ui import render_paced
-            render_paced(args.paced, res, args.render)
         return
 
     if args.review:
