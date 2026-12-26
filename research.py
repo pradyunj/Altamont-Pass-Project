@@ -55,9 +55,9 @@ def paced_replay(cap, count: int, fps: float, policy: str, process, *, clock=tim
             wait(max(0.0, due - clock()))
         if not cap.grab():
             raise ValueError(f"Video ended at offset {index}")
-        if policy == "alternate" and index % 2:
-            continue
-        if policy == "latest" and index + 1 < count and clock() >= start + (index + 1) / fps:
+        if (policy == "alternate" and index % 2) or (
+            policy == "latest" and index + 1 < count and clock() >= start + (index + 1) / fps
+        ):
             continue
         ok, image = cap.retrieve()
         if not ok or image is None:
@@ -194,8 +194,7 @@ def score(rows, entry: float = None, track: int = None) -> dict:
             raise ValueError("Threat IDs present while curtailing is off")
         if entry is not None and t < entry and _meets_lead(config.TTC_CRITICAL_S, entry - t):
             if first is None and track in ids:
-                first = t
-                delivered = ready if timed else None
+                first, delivered = t, (ready if timed else None)
             other |= bool(ids - {track})
 
     if not last or (entry is not None and entry > last):
@@ -289,8 +288,7 @@ def review_batch(manifest: Path, required_lead: float) -> dict:
 
 
 def projected_hits(paths, center, radius: float):
-    points = np.asarray(paths, dtype=float)
-    hub = np.asarray(center, dtype=float)
+    points, hub = np.asarray(paths, dtype=float), np.asarray(center, dtype=float)
     if (
         points.ndim != 3 or points.shape[1] < 2 or points.shape[2] != 2
         or hub.shape != (2,) or not np.isfinite(points).all()
@@ -306,8 +304,7 @@ def projected_hits(paths, center, radius: float):
 
 
 def first_projected_entry(path, center, radius: float) -> float:
-    points = np.asarray(path, dtype=float)
-    hub = np.asarray(center, dtype=float)
+    points, hub = np.asarray(path, dtype=float), np.asarray(center, dtype=float)
     if not projected_hits(points[None], hub, radius)[0]:
         return math.inf
     offsets = points - hub
@@ -339,8 +336,7 @@ def forecast_window(history, fps: float):
     times = times - times[-1]
     fit, velocity = _linear_fit(times, points)
     path = fit + np.arange(6)[:, None] / fps * velocity
-    residuals = points - (fit + times[:, None] * velocity)
-    rms_sq = np.mean((residuals ** 2).sum(axis=1))
+    rms_sq = np.mean(((points - (fit + times[:, None] * velocity)) ** 2).sum(axis=1))
     travel = np.linalg.norm(path[-1] - path[0])
     return path, math.sqrt(16.0 + rms_sq + (0.25 * travel) ** 2)
 
@@ -362,8 +358,7 @@ class ResidualPaths:
         path = np.asarray(path, dtype=float)
         if path.shape != (6, 2) or not math.isfinite(scale) or scale <= 0:
             raise ValueError("Expected a (6, 2) path and positive scale")
-        hits = projected_hits(path + scale * self.errors, center, radius)
-        return float(np.clip(self.weights @ hits, 0.0, 1.0))
+        return float(np.clip(self.weights @ projected_hits(path + scale * self.errors, center, radius), 0.0, 1.0))
 
 
 def grid_windows(windows, shape, phase: int):
@@ -440,8 +435,7 @@ def single_window(mask, *, second: bool = False) -> list:
         x, y, w, h = cv2.boundingRect(contour)
         if w * h < 9 or max(w, h) > side // 2:
             continue
-        fill = (cv2.contourArea(contour) + 1) / (w * h)
-        rank = fill * min(w, h) / max(w, h) * min(32.0, math.sqrt(w * h))
+        rank = ((cv2.contourArea(contour) + 1) / (w * h)) * min(w, h) / max(w, h) * min(32.0, math.sqrt(w * h))
         left = min(width - side, max(0, x + (w - side) // 2))
         top = min(height - side, max(0, y + (h - side) // 2))
         candidates.append((rank, (left, top, left + side, top + side)))
@@ -465,8 +459,7 @@ def paired_clip_gain(rows: list, method: str, baseline: str):
     counts = np.array([row[method] for row in rows])
     base = np.array([row[baseline] for row in rows])
     labels = counts[:, 0] + counts[:, 2]
-    delta = counts[:, 0] - base[:, 0]
-    fp_delta = counts[:, 1] - base[:, 1]
+    delta, fp_delta = counts[:, 0] - base[:, 0], counts[:, 1] - base[:, 1]
     if not labels.sum():
         return None
     draws = np.random.default_rng(415).integers(len(rows), size=(2000, len(rows)))
@@ -481,102 +474,6 @@ def paired_clip_gain(rows: list, method: str, baseline: str):
         "worsened_clips": int(sum(delta < 0)),
         "tied_clips": int(sum(delta == 0)),
     }
-
-
-def replay_detector(folder: Path, weights: Path, stride: int = 1) -> dict:
-    if stride < 1:
-        raise ValueError("Expected a positive stride")
-    detector, coco = _load_detector(weights)
-
-    def detect(image):
-        return model.find_birds(detector, coco, image)
-
-    keys = ("full", "motion", "grid", "largest", "compact", "selective")
-    totals = {k: np.zeros(5, dtype=int) for k in keys}
-    by_size, breakdown = {k: {} for k in keys}, {k: {} for k in keys}
-    times, calls = {k: [] for k in keys}, {k: 0 for k in keys}
-    frames = 0
-
-    clips = {}
-    for clip, index, mask, boxes in annotations(folder, stride):
-        clips.setdefault(clip, []).append((index, mask, boxes))
-    if not clips:
-        raise ValueError("No sampled frames")
-
-    clip_results = []
-    for offset, (clip, samples) in enumerate(sorted(clips.items())):
-        path = folder / f"{clip}.mp4"
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        cap = cv2.VideoCapture(str(path.resolve()))
-        pos, per_clip = -1, {k: np.zeros(3, dtype=int) for k in keys}
-        try:
-            for index, mask, boxes in sorted(samples, key=lambda item: item[0]):
-                while pos < index:
-                    if not cap.grab():
-                        raise ValueError("Video ended before annotated frame")
-                    pos += 1
-                ok, image = cap.retrieve()
-                if not ok or image.shape[:2] != mask.shape:
-                    raise ValueError("Frame and mask dimensions do not match")
-                if frames == 0:
-                    detect(image)
-
-                selective = single_window(mask, second=True)
-                start = time.perf_counter()
-                full = detect(image)
-                full_ms = 1000.0 * (time.perf_counter() - start)
-                times["full"].append(full_ms)
-
-                filtered = model.suppress_overlapping(full)
-                baseline = unmatched_labels(filtered, boxes)
-                hits = len(boxes) - len(baseline)
-                counts = (hits, len(filtered) - hits, len(baseline))
-                totals["full"][:3] += counts
-                per_clip["full"] += counts
-
-                windows = model.motion_windows(mask, image.shape)
-                methods = [
-                    ("motion", windows),
-                    ("grid", list(grid_windows(windows, image.shape, index + offset))),
-                    ("largest", windows[:1]),
-                    ("compact", selective[:1]),
-                    ("selective", selective),
-                ]
-                if frames % 2:
-                    methods.reverse()
-
-                for key, crops in methods:
-                    calls[key] += len(crops)
-                    start = time.perf_counter()
-                    birds = crop_predictions(image, full, crops, detect)
-                    times[key].append(full_ms + 1000.0 * (time.perf_counter() - start))
-                    res = match_boxes(birds, boxes, crops, by_size[key], baseline=baseline, breakdown=breakdown[key])
-                    totals[key] += res
-                    per_clip[key] += res[:3]
-                frames += 1
-        finally:
-            cap.release()
-        clip_results.append(per_clip)
-
-    result = {
-        "clips": len(clips), "frames": frames, "stride": stride,
-        "extra_calls_per_method": calls["motion"],
-        "sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
-    }
-    for key, (tp, fp, fn, inside, missed) in totals.items():
-        result[key] = {
-            "tp": int(tp), "fp": int(fp), "fn": int(fn), "extra_calls": calls[key],
-            "median_ms": float(np.median(times[key])), "p95_ms": float(np.percentile(times[key], 95)),
-        }
-        if key != "full":
-            result[key].update({
-                "full_vs_merged": breakdown[key], "enclosed_by_size": by_size[key],
-                "enclosed": int(inside), "missed_enclosed": int(missed),
-                "missed_not_enclosed": int(fn - missed),
-            })
-    result["selective_vs_compact"] = paired_clip_gain(clip_results, "selective", "compact")
-    return result
 
 
 class ReplayAssociation:
@@ -597,9 +494,7 @@ class ReplayAssociation:
         self.max_span_frames = max_span_frames
         self.weak_floor = weak_floor
         self.start_radius = start_radius
-        self.last_strong = {}
-        self.tracks = {}
-        self.next_id = 1
+        self.last_strong, self.tracks, self.next_id = {}, {}, 1
 
     def update(self, birds: list, index: int, fps: float) -> list:
         now = index / fps
@@ -637,8 +532,7 @@ class ReplayAssociation:
                     dist = previous[i].cost(birds[j], now)
                     if dist < 1e9:
                         elapsed = now - previous[i].history[-1][0]
-                        limit = 10 + (360 if len(previous[i].history) == 1 else 180) * elapsed
-                        costs[i][j] = dist / limit
+                        costs[i][j] = dist / (10 + (360 if len(previous[i].history) == 1 else 180) * elapsed)
                     else:
                         costs[i][j] += 1
             rows, cols = linear_sum_assignment(costs)
@@ -656,10 +550,7 @@ class ReplayAssociation:
                     if track in used or shared[i].sum() != 1 or shared[:, j].sum() != 1:
                         continue
                     current = matches.get(j)
-                    if current and (
-                        len(current.history) > 1 or len(track.history) < 2
-                        or now - current.history[-1][0] <= 2 / fps + 1e-9
-                    ):
+                    if current and (len(current.history) > 1 or len(track.history) < 2 or now - current.history[-1][0] <= 2 / fps + 1e-9):
                         continue
                     if min(max(track.target["bbox"][2:]), max(birds[j]["bbox"][2:])) >= 96:
                         matches[j] = track
@@ -682,10 +573,7 @@ class ReplayAssociation:
 
         if weak:
             used = set(matches.values())
-            recent = [
-                t for t in previous
-                if t not in used and len(t.history) >= 2 and index - self.last_strong[t.number] <= 2
-            ]
+            recent = [t for t in previous if t not in used and len(t.history) >= 2 and index - self.last_strong[t.number] <= 2]
             if recent:
                 costs = [[cost(t, b) for b in weak] for t in recent]
                 for i, j in zip(*linear_sum_assignment(costs)):
@@ -700,10 +588,9 @@ class ReplayAssociation:
                 track = model.Track(self.next_id)
                 self.tracks[self.next_id] = track
                 self.next_id += 1
-            center = model.bbox_center(bird["bbox"])
             if self.weak_floor is not None and bird["conf"] > config.DETECTOR_CONFIDENCE:
                 self.last_strong[track.number] = index
-            track.history.append((now, center))
+            track.history.append((now, model.bbox_center(bird["bbox"])))
             track.target = bird
             output = {**bird, "track_id": track.number}
             if len(track.history) == 5 and now - track.history[0][0] <= self.max_span_frames / fps + 1e-9:
@@ -865,24 +752,10 @@ def main():
     parser.add_argument("--association", choices=PACED_MODES)
     parser.add_argument("--track", type=int)
     parser.add_argument("--weights", type=Path)
-    parser.add_argument("--stride", type=int)
-    parser.add_argument("--confidence", type=float)
     parser.add_argument("--required-lead", type=float)
     args = parser.parse_args()
 
-    optional = {
-        "log", "policy", "size", "frames", "render", "association",
-        "track", "weights", "stride", "confidence", "required_lead",
-    }
-    used = {k for k in optional if getattr(args, k) not in (None, False)}
-
-    def allow_only(allowed: set, message: str):
-        if not used <= allowed:
-            parser.error(message)
-
     if args.paced:
-        allow_only({"weights", "policy", "size", "frames", "association", "render"},
-                   "--paced accepts --weights, --policy, --size, --frames, --association, --render")
         if not args.weights:
             parser.error("--paced requires --weights")
         if args.render and (args.render.suffix.lower() != ".mp4" or args.render.exists() or not args.render.parent.is_dir()):
@@ -891,8 +764,7 @@ def main():
         with contextlib.redirect_stdout(sys.stderr):
             res = paced_video(
                 args.paced, args.weights,
-                policy=args.policy or "latest",
-                size=args.size or 832,
+                policy=args.policy or "latest", size=args.size or 832,
                 frames=125 if args.frames is None else args.frames,
                 association=args.association or "hybrid",
             )
@@ -903,29 +775,15 @@ def main():
         return
 
     if args.review:
-        allow_only({"required_lead"}, "--review accepts only --required-lead")
         if args.required_lead is None:
             parser.error("--review requires --required-lead")
         print(json.dumps(review_batch(args.review, args.required_lead), indent=2))
         return
 
     if args.crops:
-        if args.weights:
-            allow_only({"weights", "stride", "confidence"}, "Unsupported option with --crops --weights")
-            if args.confidence is not None:
-                if not 0 < args.confidence < 1:
-                    parser.error("--confidence must be between 0 and 1")
-                config.CONFIDENCE_THRESHOLD = config.DETECTOR_CONFIDENCE = args.confidence
-            res = replay_detector(args.crops, args.weights, 1 if args.stride is None else args.stride)
-            if args.confidence is not None:
-                res["confidence"] = args.confidence
-        else:
-            allow_only(set(), "--crops without --weights takes no extra flags")
-            res = compare_crops(args.crops)
-        print(json.dumps(res, indent=2))
+        print(json.dumps(compare_crops(args.crops), indent=2))
         return
 
-    allow_only({"log", "track"}, "Telemetry scoring accepts only a CSV log and optional --track")
     if not args.log:
         parser.error("Provide a telemetry CSV")
     with args.log.open(newline="") as stream:
