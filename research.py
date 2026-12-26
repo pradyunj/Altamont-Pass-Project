@@ -898,7 +898,7 @@ def main():
             )
         print(json.dumps(res, allow_nan=False), flush=True)
         if args.render:
-            from frontend import render_paced
+            from ui import render_paced
             render_paced(args.paced, res, args.render)
         return
 

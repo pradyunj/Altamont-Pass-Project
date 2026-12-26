@@ -12,9 +12,9 @@ import numpy as np
 
 import config
 import main
-from backend import CurtailSwitch, Turbine, compute_tortuosity, resize_frame, risk_score, time_to_collision
-from frontend import Dashboard, delivered_results, render_paced, replay_panel
+from main import CurtailSwitch, Turbine, compute_tortuosity, resize_frame, risk_score, time_to_collision
 from model import analysis_rect, find_birds, motion_roi_birds, motion_windows, suppress_overlapping, tiled_birds
+from ui import Dashboard, delivered_results, render_paced, replay_panel
 from research import (
     ASSOCIATION_MODES,
     ReplayAssociation,
