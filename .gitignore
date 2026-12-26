@@ -1,26 +1,21 @@
-# Virtual Environments
 .venv/
 venv/
 ENV/
 env/
 
-# Python Cache & Bytecode
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 
-# Machine Learning Models & Weights
 *.pt
 *.onnx
 runs/
 datasets/
 
-# System Files
 .DS_Store
 Thumbs.db
 
-# Output & Recordings
 recordings/
 *.csv
 output/
