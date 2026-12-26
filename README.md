@@ -96,4 +96,4 @@ python research.py --paced sample.mp4 --weights models/bird_detector.pt --policy
 - Automatically loads your trained two-stage **YOLOv11** bird detector (`models/bird_detector.pt`) and species classifier (`models/species_classifier.pt`) when present, falling back to `yolo11n.pt`. Pass `--model path/to/weights.pt` to use another model.
 - The turbine slowdown is simulated unless you pass `--serial /dev/ttyUSB0` for an Arduino/ESP32 controller.
 - Run with `--headless` to save a screenshot or CSV without opening a window.
-- Use `--tiles` to zoom in on motion. Run `make check` (or `python -m unittest discover`) for offline checks.
+- Use `--tiles` to zoom in on motion. Run `python -m unittest discover` for offline checks.
