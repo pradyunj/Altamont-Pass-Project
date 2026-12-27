@@ -832,10 +832,45 @@ def score_identities(labels: dict, outputs: dict, *, history_frames: int = 8, or
     }
 
 
-def annotations(folder: Path, stride: int = 1):
+def screen_sources(folder: Path, manifest: Path):
+    """Check local development sources without opening any training videos."""
+    splits = {"train": set(), "development": set()}
+    links, hashes = {}, {}
+    with manifest.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            clip, split, camera, digest = (row[k].strip() for k in ("clip", "split", "camera", "sha256"))
+            if not clip or not camera or split not in splits or clip in hashes:
+                raise ValueError("Expected unique clips with known cameras and train/development roles")
+            digest = digest.lower()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("Expected a SHA256 per source")
+            splits[split].add(clip)
+            hashes[clip] = digest
+            for key in (("camera", camera), ("content", digest)):
+                links.setdefault(key, []).append(clip)
+    split = grouped_split(splits["train"], splits["development"], links.values())
+    available = {p.stem.rpartition("_")[0] for p in folder.glob("*.png")}
+    if not available or not available <= splits["development"]:
+        raise ValueError("All replay clips must be listed development sources")
+    eligible = available.intersection(split["validation"])
+    if not eligible:
+        raise ValueError("No independent development sources remain")
+    seen = set()
+    for clip in sorted(eligible):
+        with (folder / (clip + ".mp4")).open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != hashes[clip] or digest in seen:
+            raise ValueError("Changed or duplicate development video")
+        seen.add(digest)
+    return {c: split["groups"][c] for c in eligible}, len(available - eligible)
+
+
+def annotations(folder: Path, stride: int = 1, *, eligible=None):
     indices, seen = {}, set()
     for path in sorted(folder.glob("*.png")):
         clip, _, frame = path.stem.rpartition("_")
+        if eligible is not None and clip not in eligible:
+            continue
         if not clip or not frame.isdecimal() or (clip, int(frame)) in seen:
             raise ValueError(f"Invalid clip_frame.png filename: {path.name}")
         seen.add((clip, int(frame)))
@@ -860,12 +895,17 @@ def read_sample(path: Path):
     return mask, boxes
 
 
-def replay_crops(folder: Path, weights: Path, stride: int = 1) -> dict:
+def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, expected_sha=None) -> dict:
     """Score the marginal value of a second crop on identical development frames."""
     from itertools import groupby
     if stride < 1:
         raise ValueError("Expected a positive stride")
     digest = hashlib.sha256(weights.read_bytes()).hexdigest()
+    if (sources is None) != (expected_sha is None):
+        raise ValueError("Provide both source manifest and trusted weight SHA256")
+    if expected_sha is not None and digest != expected_sha.lower():
+        raise ValueError("Checkpoint SHA256 mismatch")
+    eligible, excluded = screen_sources(folder, sources) if sources is not None else (None, 0)
     detector, coco = _load_detector(weights)
 
     def detect(image):
@@ -876,10 +916,14 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1) -> dict:
     calls = dict.fromkeys(methods, 0)
     rows = []
     frames = 0
-    for clip, samples in groupby(annotations(folder, stride), key=lambda item: item[0]):
+    grouped = {}
+    sample_hash = hashlib.sha256()
+    samples_by_clip = annotations(folder, stride, eligible=eligible)
+    for clip, samples in groupby(samples_by_clip, key=lambda item: item[0]):
         video = folder / (clip + ".mp4")
         if not video.is_file():
             raise FileNotFoundError(video)
+        sample_hash.update(json.dumps(clip).encode())
         cap = cv2.VideoCapture(str(video.resolve()))
         counts = {key: np.zeros(3, dtype=int) for key in methods}
         pos = -1
@@ -892,6 +936,9 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1) -> dict:
                 ok, image = cap.retrieve()
                 if not ok or image.shape[:2] != mask.shape:
                     raise ValueError("Frame and mask must match")
+                sample_hash.update(json.dumps([index, mask.shape, boxes]).encode())
+                sample_hash.update(mask.tobytes())
+                sample_hash.update(image.tobytes())
                 windows = single_window(mask, second=True)
                 full = detect(image)
                 # Cache raw predictions so NMS always sees the original candidates.
@@ -910,11 +957,26 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1) -> dict:
         finally:
             cap.release()
         rows.append(counts)
+        if eligible is not None:
+            totals = grouped.setdefault(eligible[clip], {k: np.zeros(3, dtype=int) for k in methods})
+            for key in methods:
+                totals[key] += counts[key]
     if not rows:
         raise ValueError("No sampled frames")
     report = dict(clips=len(rows), frames=frames, stride=stride, sha256=digest,
                   confidence=config.CONFIDENCE_THRESHOLD if coco else config.DETECTOR_CONFIDENCE,
                   selective_vs_compact=paired_clip_gain(rows, "selective", "compact"))
+    report["sample_sha256"] = sample_hash.hexdigest()
+    report["source_screened"] = eligible is not None
+    if eligible is not None:
+        gain = paired_clip_gain(list(grouped.values()), "selective", "compact")
+        positive = sum(row["full"][0] + row["full"][2] > 0 for row in grouped.values())
+        report.update(excluded_clips=excluded, camera_groups=len(grouped),
+                      positive_groups=int(positive),
+                      camera_gain_95pct_pp=gain["recall_gain_95pct_pp"] if positive >= 2 else None)
+        # Never present a clip bootstrap as independent-camera uncertainty.
+        if report["selective_vs_compact"]:
+            del report["selective_vs_compact"]["recall_gain_95pct_pp"]
     for key in methods:
         tp, fp, fn = map(int, sum(row[key] for row in rows))
         report[key] = dict(tp=tp, fp=fp, fn=fn, extra_calls=calls[key])
@@ -1071,6 +1133,37 @@ class GeometryErrorTests(unittest.TestCase):
 
 
 class GroupTests(unittest.TestCase):
+    def test_duplicate_content_links_an_entire_camera_to_training(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            manifest = folder / "sources.csv"
+            def sha(name):
+                return hashlib.sha256(name.encode()).hexdigest()
+            manifest.write_text("clip,split,camera,sha256\n"
+                                f"a,train,north,{sha('a')}\n"
+                                f"b,development,south,{sha('a')}\n"
+                                f"c,development,south,{sha('c')}\n"
+                                f"d,development,west,{sha('d')}\n")
+            for name in "bcd":
+                (folder / f"{name}_0.png").touch()
+            (folder / "d.mp4").write_bytes(b"d")
+            self.assertEqual(screen_sources(folder, manifest), ({"d": "d"}, 2))
+            (folder / "d.mp4").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Changed"):
+                screen_sources(folder, manifest)
+            (folder / "unknown_0.png").touch()
+            with self.assertRaisesRegex(ValueError, "listed development"):
+                screen_sources(folder, manifest)
+
+    def test_wrong_digest_stops_before_loading_weights(self):
+        with TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "bad.pt"
+            weights.write_bytes(b"changed")
+            with patch(__name__ + "._load_detector") as load:
+                with self.assertRaisesRegex(ValueError, "Checkpoint"):
+                    replay_crops(Path(tmp), weights, sources=Path(tmp)/"missing", expected_sha="a"*64)
+                load.assert_not_called()
+
     def test_quarantine_includes_indirect_camera_links(self):
         groups = [["a", "b"], ["c", "b"], ["f", "e"]]
         split = grouped_split(["a"], ["b", "c", "e", "f"], groups)
@@ -1814,10 +1907,15 @@ def run_cli():
     parser.add_argument("--early", action="store_true", help="allow three-point forecasts after three observations")
     parser.add_argument("--track", type=int)
     parser.add_argument("--weights", type=Path)
+    parser.add_argument("--sources", type=Path, help="development screening CSV: clip,split,camera,sha256")
+    parser.add_argument("--weight-sha256", help="trusted digest for screened replay")
     parser.add_argument("--stride", type=int, help="sample every Nth labeled frame per clip")
     parser.add_argument("--required-lead", type=float)
     args = parser.parse_args()
 
+    if args.sources is not None or args.weight_sha256 is not None:
+        if not (args.crops and args.weights and args.sources and args.weight_sha256):
+            parser.error("Screening requires --crops --weights --sources --weight-sha256")
     if args.stride is not None and not (args.crops and args.weights and args.stride > 0):
         parser.error("--stride needs --crops and --weights and must be positive")
     if args.paced:
@@ -1843,7 +1941,8 @@ def run_cli():
 
     if args.crops:
         with contextlib.redirect_stdout(sys.stderr):
-            result = (replay_crops(args.crops, args.weights, args.stride or 1)
+            result = (replay_crops(args.crops, args.weights, args.stride or 1,
+                                   sources=args.sources, expected_sha=args.weight_sha256)
                       if args.weights else compare_crops(args.crops))
         print(json.dumps(result, indent=2))
         return
