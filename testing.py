@@ -917,6 +917,7 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
     rows = []
     frames = 0
     grouped = {}
+    membership = []
     sample_hash = hashlib.sha256()
     samples_by_clip = annotations(folder, stride, eligible=eligible)
     for clip, samples in groupby(samples_by_clip, key=lambda item: item[0]):
@@ -958,6 +959,7 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
             cap.release()
         rows.append(counts)
         if eligible is not None:
+            membership.append(eligible[clip])
             totals = grouped.setdefault(eligible[clip], {k: np.zeros(3, dtype=int) for k in methods})
             for key in methods:
                 totals[key] += counts[key]
@@ -971,6 +973,12 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
     if eligible is not None:
         gain = paired_clip_gain(list(grouped.values()), "selective", "compact")
         positive = sum(row["full"][0] + row["full"][2] > 0 for row in grouped.values())
+        # Number cameras by first sampled clip, independent of local camera names.
+        ids = {camera: i for i, camera in enumerate(grouped)}
+        partition = json.dumps([ids[c] for c in membership]).encode()
+        report["partition_sha256"] = hashlib.sha256(partition).hexdigest()
+        report["camera_counts"] = {k: [row[k].tolist() for row in grouped.values()]
+                                   for k in methods}
         report.update(excluded_clips=excluded, camera_groups=len(grouped),
                       positive_groups=int(positive),
                       camera_gain_95pct_pp=gain["recall_gain_95pct_pp"] if positive >= 2 else None)
@@ -983,6 +991,53 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
         if key != "full":
             report[key]["full_vs_merged"] = breakdown[key]
     return report
+
+
+def compare_detectors(stock, candidate):
+    """Pair screened development reports by sampled frames and camera membership."""
+    import re
+    reports = (stock, candidate)
+    for report in reports:
+        if report.get("source_screened") is not True:
+            raise ValueError("Both replays need source screening")
+        for key in ("sha256", "sample_sha256", "partition_sha256"):
+            if not re.fullmatch("[0-9a-f]{64}", report.get(key, "")):
+                raise ValueError(f"Missing or invalid {key}")
+        if not 0 <= report["confidence"] <= 1:
+            raise ValueError("Invalid confidence")
+    for key in ("sample_sha256", "partition_sha256", "camera_groups", "frames", "clips"):
+        if stock[key] != candidate[key]:
+            raise ValueError(f"Different replay inputs: {key}")
+    if stock["sha256"] == candidate["sha256"]:
+        raise ValueError("Expected different checkpoints")
+
+    result = {name: {k: r[k] for k in ("sha256", "confidence")}
+              for name, r in zip(("stock", "candidate"), reports)}
+    labels = None
+    for method in ("full", "compact", "selective"):
+        arrays = []
+        for report in reports:
+            counts = np.asarray(report["camera_counts"][method])
+            if (counts.shape != (stock["camera_groups"], 3) or not counts.size
+                    or counts.dtype.kind != "i" or counts.min() < 0):
+                raise ValueError("Expected nonnegative integer TP, FP, FN per camera")
+            if counts.sum(axis=0).tolist() != [report[method][k] for k in ("tp", "fp", "fn")]:
+                raise ValueError("Totals disagree with camera counts")
+            support = counts[:, 0] + counts[:, 2]
+            if labels is not None and not np.array_equal(labels, support):
+                raise ValueError("Different label counts per camera")
+            labels = support
+            arrays.append(counts)
+        rows = [dict(old=a, new=b) for a, b in zip(*arrays)]
+        gain = paired_clip_gain(rows, "new", "old")
+        if gain is None:
+            gain = dict(recall_gain_pp=None, extra_unmatched=candidate[method]["fp"] - stock[method]["fp"])
+        if np.count_nonzero(labels) < 2:
+            gain["recall_gain_95pct_pp"] = None
+        result[method] = {k.replace("_clips", "_groups"): v for k, v in gain.items()}
+    result.update(camera_groups=len(labels), positive_groups=int(np.count_nonzero(labels)),
+                  labels=int(labels.sum()), sample_sha256=stock["sample_sha256"])
+    return result
 
 
 def compare_crops(folder: Path) -> dict:
@@ -1640,6 +1695,42 @@ class DisplayGeometryTests(unittest.TestCase):
             self.assertEqual(tiled_birds(None, False, src), [target])
 
 
+class DetectorComparisonTests(unittest.TestCase):
+    @staticmethod
+    def report(digest, rows):
+        methods = ("full", "compact", "selective")
+        report = dict(source_screened=True, sha256=digest * 64, sample_sha256="a" * 64,
+                      partition_sha256="b" * 64, clips=len(rows), frames=100,
+                      camera_groups=len(rows), confidence=0.25,
+                      camera_counts={k: rows for k in methods})
+        for k in methods:
+            report[k] = dict(zip(("tp", "fp", "fn"), map(sum, zip(*rows))))
+        return report
+
+    def test_camera_pairing(self):
+        a = self.report("1", [[2, 0, 6], [2, 2, 0], [0, 1, 0]])
+        b = self.report("2", [[5, 1, 3], [1, 1, 1], [0, 3, 0]])
+        gain = compare_detectors(a, b)["compact"]
+        self.assertEqual(gain["recall_gain_pp"], 20)
+        self.assertEqual(gain["extra_unmatched"], 2)
+        self.assertEqual(gain["worsened_groups"], 1)
+        self.assertEqual(gain["recall_gain_95pct_pp"], [-50, 37.5])
+        for key, value in (("partition_sha256", "f" * 64), ("sample_sha256", "c" * 64),
+                           ("source_screened", False), ("full", dict(tp=9, fp=5, fn=4))):
+            with self.assertRaises(ValueError):
+                compare_detectors(a, dict(b, **{key: value}))
+        with self.assertRaises(ValueError):
+            compare_detectors(a, self.report("2", list(reversed(b["camera_counts"]["full"]))))
+
+    def test_sparse_support(self):
+        for n in (0, 1):
+            gain = compare_detectors(self.report("1", [[0, 3, n], [0, 1, 0]]),
+                                     self.report("2", [[n, 0, 0], [0, 2, 0]]))["full"]
+            self.assertIsNone(gain["recall_gain_95pct_pp"])
+            self.assertEqual(gain["recall_gain_pp"], 100 if n else None)
+            self.assertEqual(gain["extra_unmatched"], -2)
+
+
 class CropTests(unittest.TestCase):
     def test_selective_replay_shares_predictions_and_counts_empty_frames(self):
         with TemporaryDirectory() as tmp:
@@ -2117,6 +2208,8 @@ def run_cli():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--daboisv1-photo", "--dabois-photo", dest="dabois_photo", type=Path, help="daboisv1 conservative still-photo mode")
     mode.add_argument("--daboisv1", "--dabois", dest="dabois", type=Path, help="daboisv1 offline tracking, write to a new positional CSV")
+    mode.add_argument("--compare", nargs=2, type=Path, metavar=("STOCK", "CANDIDATE"),
+                      help="compare two source-screened crop JSON reports")
     mode.add_argument("--paced", type=Path, help="clocked replay of a constant-FPS local video")
     mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
     mode.add_argument("--review", type=Path, help="CSV manifest of reviewed telemetry clips")
@@ -2144,6 +2237,15 @@ def run_cli():
             parser.error("Screening requires --crops --weights --sources --weight-sha256")
     if args.stride is not None and not (args.crops and args.weights and args.stride > 0):
         parser.error("--stride needs --crops and --weights and must be positive")
+    if args.compare:
+        if args.log or args.weights:
+            parser.error("--compare takes only two JSON reports")
+        try:
+            result = compare_detectors(*(json.loads(p.read_text()) for p in args.compare))
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
     if args.dabois or args.dabois_photo:
         models = Path(__file__).resolve().parent / "models"
         if args.dabois_photo:
