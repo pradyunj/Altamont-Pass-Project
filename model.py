@@ -1,6 +1,7 @@
 import math
 import os
 from collections import deque
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -228,6 +229,250 @@ def suppress_overlapping(birds: list, iou_limit: float = 0.45) -> list:
         if all(compute_iou(bird["bbox"], other["bbox"]) < iou_limit for other in kept):
             kept.append(bird)
     return kept
+
+
+@dataclass(frozen=True)
+class _Sighting:
+    frame: int
+    x: float
+    y: float
+    size: float
+    confidence: float
+    patch: np.ndarray = field(default=None, repr=False, compare=False)
+
+
+class DaboisTracker:
+    """Causal daboisv1 tracker. One instance per constant-rate video, in source pixels."""
+
+    floor = 0.20
+    lead_seconds = 0.20
+    _reject = 1e6
+
+    def __init__(self, fps, width=1280):
+        if not math.isfinite(fps) or fps <= 0 or width <= 0:
+            raise ValueError("Expected a positive frame rate and width")
+        self.fps = fps
+        self.scale = width / 1280
+        self.gray = deque(maxlen=10)
+        self.tracks = {}
+        self.next_id = 1
+        self.index = -1
+
+    def foreground(self, frame):
+        """Keep pixels differing from several old frames. Ignore widespread camera movement."""
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+        self.gray.append(gray)
+        if len(self.gray) < 4:
+            return []
+        dist = cv2.absdiff(gray, self.gray[-4])
+        for offset in (6, 9):
+            if len(self.gray) > offset:
+                dist = cv2.min(dist, cv2.absdiff(gray, self.gray[-1-offset]))
+        mask = cv2.threshold(dist, 22, 255, cv2.THRESH_BINARY)[1]
+        if cv2.countNonZero(mask) > gray.size * .05:
+            return []
+        side = 2 * round(3 * self.scale) + 1
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((side, side), np.uint8))
+        boxes = []
+        for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            box = cv2.boundingRect(contour)
+            w, h = box[2:]
+            if min(w, h) < 6 * self.scale or max(w, h) > 6 * min(w, h):
+                continue
+            if 12 * self.scale <= max(w, h) <= 170 * self.scale:
+                if cv2.contourArea(contour) >= max(48 * self.scale ** 2, w * h * .16):
+                    boxes.append(box)
+        return boxes if len(boxes) <= 16 else []
+
+    @staticmethod
+    def _velocity(points):
+        # Fit against actual frame numbers so skipped detections do not inflate speed.
+        mean = sum(p.frame for p in points) / len(points)
+        denom = sum((p.frame - mean) ** 2 for p in points)
+        vx = sum((p.frame - mean) * (p.x - points[-1].x) for p in points) / denom
+        vy = sum((p.frame - mean) * (p.y - points[-1].y) for p in points) / denom
+        return vx, vy
+
+    @staticmethod
+    def _patch(gray, x, y, size):
+        if gray is None:
+            return None
+        radius = min(96, int(.85 * size + 4))
+        side = 2 * radius + 1
+        return cv2.getRectSubPix(gray, (side, side), (x, y))
+
+    @staticmethod
+    def _flow_offset(first, last):
+        """Estimate residual displacement inside two bird-centered patches."""
+        if first is None or last is None:
+            return None
+        radius = min(len(first), len(last)) // 2
+
+        def crop(patch):
+            start = len(patch) // 2 - radius
+            end = start + 2 * radius + 1
+            return patch[start:end, start:end]
+
+        axis = np.linspace(-.32, .32, 5, dtype=np.float32) * radius + radius
+        grid = np.array([(x, y) for x in axis for y in axis], dtype=np.float32)
+        side = max(7, 2 * int(.15 * radius) + 1)
+        end, status, _ = cv2.calcOpticalFlowPyrLK(
+            crop(first), crop(last), grid, None, winSize=(side, side), maxLevel=1
+        )
+        if end is None:
+            return None
+        delta = end - grid
+        valid = (status.ravel() != 0) & (np.linalg.norm(delta, axis=1) < .6 * radius)
+        if np.count_nonzero(valid) < 5:
+            return None
+        dx, dy = np.median(delta[valid], axis=0)
+        return float(dx), float(dy)
+
+    def _forecast_velocity(self, points):
+        """Use pixel motion only for forecasts, keeping it out of association."""
+        recent = points[-4:]
+        last = recent[-1]
+        if last.patch is None:
+            return self._velocity(points), points
+
+        # Register each small patch against the latest one. The residual is
+        # relative to moving crop centers. Subtract it from the older center.
+        aligned = []
+        for p in recent[:-1]:
+            shift = self._flow_offset(p.patch, last.patch)
+            if shift is None:
+                if p is recent[-3]:
+                    return self._velocity(points), points
+                shift = (0., 0.)
+            aligned.append(replace(p, x=p.x - shift[0], y=p.y - shift[1]))
+        aligned.append(last)
+
+        # Respond quickly to turns while smoothing out changes in wing shape.
+        vx, vy = self._velocity(aligned[-3:])
+        ax, ay = self._velocity(aligned)
+        bx, by = self._velocity(recent)
+        ux, uy = (ax + bx) / 2, (ay + by) / 2
+        mx, my = (vx + ux) / 2, (vy + uy) / 2
+        # Speeds are in pixels per second at a reference width of 1280.
+        factor = self.fps / self.scale
+        if math.hypot(mx, my) * factor < 500:
+            if math.hypot(vx - ux, vy - uy) * factor >= 150:
+                mx, my = ux, uy
+            return (.9 * mx, .9 * my), recent
+
+        # For fast flight keep the five-point fit unless recent movement
+        # changes substantially. Limit the correction to half the difference.
+        ux, uy = self._velocity(points)
+        dx, dy = vx - ux, vy - uy
+        disagreement = math.hypot(dx, dy) * factor
+        weight = min(.5, max(0., (disagreement - 150) / 300))
+        return (ux + weight * dx, uy + weight * dy), points
+
+    def _candidates(self, birds, regions):
+        regions = list(regions)
+        for bird in birds:
+            if bird["conf"] < self.floor:
+                continue
+            box = bird["bbox"]
+            overlap, j = max(((compute_iou(box, other), j) for j, other in enumerate(regions)),
+                             default=(0, None))
+            if overlap >= .25:
+                box = tuple(.6 * a + .4 * b for a, b in zip(box, regions.pop(j)))
+            yield dict(bird, bbox=box, source="fused" if overlap >= .25 else "detector")
+        for box in regions:
+            yield dict(bbox=box, conf=0., source="motion")
+
+    def _cost(self, history, bird):
+        last = history[-1]
+        step = self.index - last.frame
+        dt = step / self.fps
+        x, y = bbox_center(bird["bbox"])
+        dx, dy = x - last.x, y - last.y
+        size = max(bird["bbox"][2:])
+        ratio = max(size, last.size) / max(1, min(size, last.size))
+        if ratio > 3:
+            return self._reject
+        s = self.scale
+        if len(history) == 1:
+            # Allow a fast first step before direction is known.
+            distance = math.hypot(dx, dy)
+            gate = min(190*s, max(100*s, 3*last.size)) if dt < .09 else 60*s
+        else:
+            vx, vy = self._velocity(history[-3:])
+            distance = math.hypot(dx - vx * step, dy - vy * step)
+            speed = math.hypot(vx, vy) * self.fps
+            gate = 1.4 * (max(16*s, min(52*s, last.size)) + (220*s + .3*speed) * dt)
+            if dt > .09:
+                distance = min(distance, math.hypot(dx, dy) + .35 * gate)
+        if distance > gate:
+            return self._reject
+        penalty = .2 * (1 - bird["conf"])
+        if bird["source"] == "motion":
+            # Motion can bridge a short dropout only after two independent detector hits.
+            hits = [p.frame for p in history if p.confidence >= self.floor]
+            if (len(hits) < 2 or self.index - hits[-2] > .32 * self.fps
+                    or self.index - hits[-1] > .16 * self.fps
+                    or ratio > 2 or distance > .25 * gate):
+                return self._reject
+            penalty = .55
+        return distance / gate + .28 * math.log(ratio) + 3 * dt + penalty
+
+    def update(self, birds, index, regions=(), *, associations=None, gray=None):
+        """Associate suppressed detector boxes and optional foreground observations."""
+        if type(index) is not int or index <= self.index:
+            raise ValueError("Expected increasing, nonnegative frame numbers")
+        self.index = index
+        self.tracks = {k: h for k, h in self.tracks.items() if index - h[-1].frame <= .5 * self.fps}
+        ids = list(self.tracks)
+        candidates = list(self._candidates(birds, regions))
+        matches = {}
+        if ids and candidates:
+            cost = np.array([[self._cost(self.tracks[k], b) for b in candidates] for k in ids])
+            rows, cols = linear_sum_assignment(cost)
+            matches = {j: ids[i] for i, j in zip(rows, cols) if cost[i, j] < self._reject}
+
+        visible = []
+        for j, bird in enumerate(candidates):
+            if j in matches:
+                key = matches[j]
+            elif bird["source"] == "motion":
+                continue
+            else:
+                key = self.next_id
+                self.next_id += 1
+                self.tracks[key] = []
+            history = self.tracks[key]
+            box = bird["bbox"]
+            x, y = bbox_center(box)
+            size = max(box[2:])
+            last = _Sighting(index, x, y, size, bird["conf"], self._patch(gray, x, y, size))
+            history.append(last)
+            del history[:-12]
+            bird["track_id"] = key
+            if associations is not None:
+                associations.append(bird)
+
+            recent = [p for p in history if index - p.frame <= .32 * self.fps]
+            strong = max(p.confidence for p in recent) >= .45
+            repeated = len(recent) >= 2 and index - recent[-2].frame <= .12 * self.fps
+            travel = math.hypot(last.x - recent[0].x, last.y - recent[0].y)
+            moving = len(recent) >= 3 and travel > max(10 * self.scale, .5 * last.size)
+            if last.confidence < .60 and not (repeated and (strong or moving)):
+                continue
+            if len(recent) >= 3:
+                (vx, vy), points = self._forecast_velocity(recent[-5:])
+                lead = self.fps * self.lead_seconds
+                bird["forecast"] = (last.x + vx * lead, last.y + vy * lead)
+                bird["observations"] = [p.frame for p in points]
+                bird["horizon"] = lead
+            visible.append(bird)
+        return visible
+
+    def process(self, detector, frame):
+        birds = find_birds(detector, False, frame, pilot_size=832, pilot_confidence=self.floor)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return self.update(suppress_overlapping(birds), self.index + 1, self.foreground(gray), gray=gray)
 
 
 def vote_label(votes: dict, bird: dict) -> dict:

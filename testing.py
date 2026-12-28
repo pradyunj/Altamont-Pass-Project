@@ -1887,10 +1887,236 @@ class WarningTests(unittest.TestCase):
         self.assertEqual([b["conf"] for b in suppress_overlapping(candidates)], [0.91, 0.65])
 
 
+def dabois_photo(image: Path, weights: Path):
+    """Still-photo mode. Use the conservative blend without video confirmation."""
+    if not image.is_file():
+        raise ValueError("Expected a local photo")
+    frame = cv2.imread(str(image))
+    if frame is None:
+        raise ValueError("Cannot decode image")
+    detector, _ = _load_detector(weights, single_only=True)
+    birds = find_birds(detector, False, frame)
+    return [dict(xywh=list(map(int, bird["bbox"])), confidence=bird["conf"])
+            for bird in birds if bird["conf"] > .45]
+
+
+def dabois_video(video: Path, weights: Path, output: Path, frames=None):
+    """Process a local constant-FPS file in order. Times are video time, not live deadlines."""
+    if not video.is_file() or video.suffix.lower() not in (".mov", ".mp4", ".avi"):
+        raise ValueError("Expected a local MP4, MOV, or AVI")
+    if frames is not None and (type(frames) is not int or frames < 1):
+        raise ValueError("Expected a positive frame limit")
+    if output.exists():
+        raise FileExistsError(output)
+    detector, _ = _load_detector(weights, single_only=True)
+    cap = cv2.VideoCapture(str(video.resolve()))
+    durations = []
+    seen = forecasts = 0
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        ok, frame = cap.read()
+        if not ok:
+            raise ValueError("Unreadable video")
+        tracker = model.DaboisTracker(fps, frame.shape[1])
+        shape = frame.shape
+        with output.open("x", newline="") as stream:
+            log = csv.writer(stream)
+            log.writerow(["frame", "video_s", "processing_ms", "track_id", "source", "confidence",
+                          "x", "y", "width", "height", "observations", "target_s", "forecast_x", "forecast_y"])
+            while ok:
+                if frame.shape != shape:
+                    raise ValueError("Frame dimensions changed during replay")
+                start = time.perf_counter()
+                birds = tracker.process(detector, frame)
+                elapsed = (time.perf_counter() - start) * 1000
+                durations.append(elapsed)
+                now = tracker.index / fps
+                row = [tracker.index, now, elapsed]
+                if not birds:
+                    log.writerow(row + [""] * 11)
+                for bird in birds:
+                    seen += 1
+                    forecast = [""] * 4
+                    if "forecast" in bird:
+                        forecasts += 1
+                        forecast = [json.dumps(bird["observations"]), now + tracker.lead_seconds,
+                                    *bird["forecast"]]
+                    log.writerow(row + [bird["track_id"], bird["source"], bird["conf"] or "",
+                                        *bird["bbox"], *forecast])
+                if frames is not None and len(durations) == frames:
+                    break
+                ok, frame = cap.read()
+            if not ok and len(durations) < count:
+                raise ValueError("Video ended early, CSV contains a partial replay")
+    finally:
+        cap.release()
+    return dict(frames=len(durations), fps=fps, boxes=seen, forecasts=forecasts,
+                p50_ms=float(np.median(durations)), p95_ms=float(np.percentile(durations, 95)))
+
+
+class DaboisTests(unittest.TestCase):
+    @staticmethod
+    def bird(x, confidence=.8):
+        return dict(bbox=(x - 10, 40, 20, 20), conf=confidence)
+
+    def test_reject_single_weak_and_stationary_clutter(self):
+        tracker = model.DaboisTracker(25)
+        for i in range(10):
+            self.assertEqual(tracker.update([self.bird(90, .35)], i), [])
+        self.assertEqual(tracker.update([], 10), [])
+
+    def test_fast_start_and_confirmation(self):
+        tracker = model.DaboisTracker(25)
+        self.assertEqual(tracker.update([self.bird(20, .49)], 0), [])
+        self.assertEqual(tracker.update([self.bird(24, .24)], 1)[0]["track_id"], 1)
+        self.assertEqual(tracker.update([self.bird(500)], 2)[0]["track_id"], 2)
+
+    def test_crossing_order_and_forecast(self):
+        tracker = model.DaboisTracker(25)
+        for i in range(5):
+            birds = [self.bird(100+20*i), self.bird(240-20*i)]
+            out = tracker.update(birds[::-1] if i % 2 else birds, i)
+        self.assertEqual([b["track_id"] for b in out], [1, 2])
+        self.assertEqual([b["forecast"] for b in out], [(280, 50), (60, 50)])
+        self.assertEqual(out[0]["observations"], [0, 1, 2, 3, 4])
+
+    def test_motion_cannot_invent_or_perpetuate_bird(self):
+        tracker = model.DaboisTracker(25)
+        region = [(90, 40, 20, 20)]
+        self.assertFalse(tracker.update([], 0, region))
+        tracker.update([self.bird(100)], 1)
+        self.assertFalse(tracker.update([], 2, region))
+        tracker.update([self.bird(100)], 3)
+        for i in range(4, 8):
+            hit = tracker.update([], i, region)[0]
+            self.assertEqual((hit["track_id"], hit["source"], hit["conf"]), (1, "motion", 0))
+        self.assertFalse(tracker.update([], 8, region))
+        self.assertEqual(tracker.update([self.bird(100)], 25)[0]["track_id"], 2)
+
+    def test_gaps_and_fps(self):
+        tracker = model.DaboisTracker(30)
+        for i in (0, 2, 5):
+            out = tracker.update([self.bird(50 + 2*i)], i)
+        np.testing.assert_allclose(out[0]["forecast"], (72, 50), atol=1e-9)
+        self.assertEqual(out[0]["observations"], [0, 2, 5])
+        with self.assertRaises(ValueError):
+            tracker.update([], 5)
+        with self.assertRaises(ValueError):
+            model.DaboisTracker(float("nan"))
+
+    def test_camera_change_and_local_motion(self):
+        tracker = model.DaboisTracker(25)
+        frame = np.zeros((240, 320, 3), np.uint8)
+        for _ in range(3):
+            self.assertFalse(tracker.foreground(frame))
+        frame[40:70, 90:115] = 255
+        self.assertEqual(len(tracker.foreground(frame)), 1)
+        self.assertFalse(tracker.foreground(np.full_like(frame, 255)))
+
+    def test_photo_filter(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "frame.png"
+            cv2.imwrite(str(path), np.zeros((64, 64, 3), np.uint8))
+            birds = [self.bird(24, .45), self.bird(30, .51)]
+            with patch(__name__ + "._load_detector", return_value=(Mock(), False)), \
+                    patch(__name__ + ".find_birds", return_value=birds):
+                result = dabois_photo(path, Path("test.pt"))
+            self.assertEqual(result, [dict(xywh=[20, 40, 20, 20], confidence=.51)])
+
+    def test_fast_bird_and_partial_dropout(self):
+        tracker = model.DaboisTracker(25)
+        for i in range(3):
+            birds = [dict(bbox=(120 * i, 50, 60, 25), conf=.8)]
+            out = tracker.update(birds, i)
+            self.assertEqual(out[0]["track_id"], 1)
+        self.assertEqual(out[0]["forecast"], (870., 62.5))
+        self.assertFalse(tracker.update([], 3, [(15, 10, 60, 25)]))
+        self.assertFalse(tracker.update([], 4))
+
+    def test_flow_tracks_texture_inside_wobbling_boxes(self):
+        rng = np.random.default_rng(82)
+        texture = rng.integers(0, 256, (65, 65), dtype=np.uint8)
+        shifted = cv2.warpAffine(texture, np.float32([[1, 0, 2], [0, 1, -1]]), (65, 65))
+        offset = model.DaboisTracker._flow_offset(texture, shifted)
+        np.testing.assert_allclose(offset, (2, -1), atol=.35)
+        self.assertIsNone(model.DaboisTracker._flow_offset(None, shifted))
+
+    def test_flat_image_falls_back_to_center_velocity(self):
+        flat = np.zeros((120, 200), dtype=np.uint8)
+        tracker = model.DaboisTracker(25)
+        for i in range(5):
+            bird = tracker.update([self.bird(40 + i * 6)], i, gray=flat)[0]
+        self.assertEqual(bird["forecast"], (94., 50.))
+        self.assertEqual(bird["observations"], [0, 1, 2, 3, 4])
+
+    def test_flow_changes_forecasts_only(self):
+        frame = np.zeros((140, 200), dtype=np.uint8)
+        plain, refined = model.DaboisTracker(25), model.DaboisTracker(25)
+        with patch.object(model.DaboisTracker, "_flow_offset", return_value=(0., 0.)):
+            for i in range(8):
+                detections = [] if i == 5 else [self.bird(50 + i * 6), self.bird(160, .28)]
+                old = plain.update(detections, i)
+                new = refined.update(detections, i, gray=frame)
+                for field in ["track_id", "bbox", "conf", "source", "horizon"]:
+                    self.assertEqual([r.get(field) for r in old], [r.get(field) for r in new])
+                self.assertEqual(["forecast" in r for r in old], ["forecast" in r for r in new])
+                if i == 4:
+                    self.assertEqual(new[0]["observations"], [1, 2, 3, 4])
+                    self.assertAlmostEqual(new[0]["forecast"][0], 74 + 6 * .90 * 5)
+                if i == 7:
+                    self.assertEqual(new[0]["observations"], [3, 4, 6, 7])
+                    self.assertAlmostEqual(new[0]["forecast"][0], 92 + 6 * .90 * 5)
+
+    def test_flow_cannot_start_a_track(self):
+        pixels = np.random.default_rng(42).integers(0, 256, (100, 200), dtype=np.uint8)
+        tracker = model.DaboisTracker(25)
+        with patch.object(model.DaboisTracker, "_flow_offset") as flow:
+            for i in range(6):
+                self.assertEqual(tracker.update([], i, [(20+i, 30, 25, 25)], gray=pixels), [])
+            flow.assert_not_called()
+
+    def test_fast_track_keeps_constant_speed(self):
+        tracker = model.DaboisTracker(25)
+        gray = np.zeros((140, 400), dtype=np.uint8)
+        with patch.object(model.DaboisTracker, "_flow_offset", return_value=(0., 0.)):
+            for i in range(5):
+                bird = tracker.update([self.bird(50 + i * 35)], i, gray=gray)[0]
+        self.assertEqual(bird["forecast"], (365., 50.))
+        self.assertEqual(bird["observations"], [0, 1, 2, 3, 4])
+
+    def test_dabois_csv_is_exclusive(self):
+        with TemporaryDirectory() as folder:
+            video = Path(folder) / "demo.mp4"
+            video.touch()
+            log = video.with_suffix(".csv")
+            cap = Mock()
+            cap.get.side_effect = [25, 4]
+            frame = np.zeros((80, 160, 3), np.uint8)
+            cap.read.side_effect = [(True, frame)] * 4 + [(False, None)]
+            with patch(__name__ + "._load_detector", return_value=(Mock(), False)), \
+                    patch.object(cv2, "VideoCapture", return_value=cap), \
+                    patch.object(model, "find_birds", side_effect=[[], *[[self.bird(i)] for i in (20, 24, 28)]]):
+                result = dabois_video(video, Path("test.pt"), log)
+            self.assertEqual((result["frames"], result["forecasts"]), (4, 1))
+            cap.release.assert_called_once()
+            with log.open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertFalse(rows[0]["track_id"])
+            self.assertEqual(float(rows[-1]["forecast_x"]), 48)
+            self.assertAlmostEqual(float(rows[-1]["target_s"]), .32)
+            saved = log.read_bytes()
+            with self.assertRaises(FileExistsError):
+                dabois_video(video, Path("test.pt"), log)
+            self.assertEqual(log.read_bytes(), saved)
+
+
 def run_cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, nargs="?")
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--daboisv1-photo", "--dabois-photo", dest="dabois_photo", type=Path, help="daboisv1 conservative still-photo mode")
+    mode.add_argument("--daboisv1", "--dabois", dest="dabois", type=Path, help="daboisv1 offline tracking, write to a new positional CSV")
     mode.add_argument("--paced", type=Path, help="clocked replay of a constant-FPS local video")
     mode.add_argument("--crops", type=Path, help="folder of clip_frame.png masks and pixel xyxy .txt labels")
     mode.add_argument("--review", type=Path, help="CSV manifest of reviewed telemetry clips")
@@ -1918,6 +2144,26 @@ def run_cli():
             parser.error("Screening requires --crops --weights --sources --weight-sha256")
     if args.stride is not None and not (args.crops and args.weights and args.stride > 0):
         parser.error("--stride needs --crops and --weights and must be positive")
+    if args.dabois or args.dabois_photo:
+        models = Path(__file__).resolve().parent / "models"
+        if args.dabois_photo:
+            if args.log or args.frames:
+                parser.error("--dabois-photo emits JSON and accepts a single image")
+            with contextlib.redirect_stdout(sys.stderr):
+                result = dabois_photo(args.dabois_photo, args.weights or models / "dabois_photo.pt")
+            print(json.dumps(result, indent=2, allow_nan=False))
+            return
+        if not args.log:
+            parser.error("--dabois requires a new output CSV path")
+        if (args.policy or args.size or args.association or args.confirm_two or args.early
+                or args.motion != "linear5" or args.horizon != 5):
+            parser.error("--dabois uses a fixed tracker and 0.20 second forecast")
+        cv2.setNumThreads(0)
+        with contextlib.redirect_stdout(sys.stderr):
+            result = dabois_video(args.dabois, args.weights or models / "dabois_v1.pt", args.log, args.frames)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+
     if args.paced:
         if not args.weights:
             parser.error("--paced requires --weights")
