@@ -858,7 +858,10 @@ def screen_sources(folder: Path, manifest: Path):
     seen = set()
     for clip in sorted(eligible):
         with (folder / (clip + ".mp4")).open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            hasher = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(block)
+            digest = hasher.hexdigest()
         if digest != hashes[clip] or digest in seen:
             raise ValueError("Changed or duplicate development video")
         seen.add(digest)
@@ -2009,7 +2012,14 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None):
         ok, frame = cap.read()
         if not ok:
             raise ValueError("Unreadable video")
-        tracker = model.DaboisTracker(fps, frame.shape[1])
+        companion = weights.with_name("dabois_flight.pt")
+        flight = None
+        if weights.name == "dabois_v1.pt" and companion.is_file():
+            if hashlib.sha256(weights.read_bytes()).hexdigest() != (
+                    "8592d82b44888f82877c9aa7cdb563aca01d1841566da303a2cac42ae11fd998"):
+                raise ValueError("The flight model requires the matching daboisv1 detector")
+            flight = model.DaboisFlight(companion)
+        tracker = model.DaboisTracker(fps, frame.shape[1], flight=flight)
         shape = frame.shape
         with output.open("x", newline="") as stream:
             log = csv.writer(stream)
@@ -2043,7 +2053,168 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None):
     finally:
         cap.release()
     return dict(frames=len(durations), fps=fps, boxes=seen, forecasts=forecasts,
+                predictor="daboisv1-flight" if flight is not None else "optical-flow",
                 p50_ms=float(np.median(durations)), p95_ms=float(np.percentile(durations, 95)))
+
+
+class FlightTests(unittest.TestCase):
+    """Exercise the video upgrade without importing torch or downloading any weights."""
+
+    @staticmethod
+    def engine():
+        head = object.__new__(model.DaboisFlight)
+        head.frames = model.deque(maxlen=8)
+        head.blurred = model.deque(maxlen=8)
+        head.centers = [np.zeros((5, 2, 20)), np.zeros((5, 2))] + [
+            np.zeros((5, 2, 2)), np.zeros((5, 2))] * 2
+        head.motion = [np.zeros((5, 2, 48)), *head.centers[1:]]
+        return head
+
+    @staticmethod
+    def point(i, x, score=.8, size=20):
+        ev = model._Evidence(score, .98, .95, .8, (size, size), (x, 80.), (0., 0.), (0., 0.))
+        return model._Sighting(i, x, 80., size, score, evidence=ev)
+
+    def test_reject_damaged_weights(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "bad.pt"
+            path.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "weights"):
+                model.DaboisFlight(path)
+
+    def test_fit_uses_video_time_and_image_scale(self):
+        head = self.engine()
+        for fps, scale in [(25, 1.), (30, .5), (50, 1.5)]:
+            points = [self.point(i, (100 + i*250/fps)*scale) for i in (0, 1, 3, 4)]
+            x, y = head.predict(points, fps, scale, lambda *_: None)
+            self.assertAlmostEqual(x, points[-1].x + 50*scale)
+            self.assertAlmostEqual(y, 80.)
+
+    def test_weak_boxes_cannot_start_tracks(self):
+        head = self.engine()
+        frame = np.zeros((180, 320), dtype=np.uint8)
+        for i in range(10):
+            self.assertEqual(head.candidates([dict(bbox=(10+i, 10, 8, 8), conf=.15)], frame, .25), [])
+        self.assertEqual(len(head.frames), 8)
+        self.assertEqual(head._regions(255-frame, .25), [])
+
+    def test_temporal_confirmation_rejects_large_or_stationary_clutter(self):
+        head = self.engine()
+        head.frames.append(np.zeros((720, 1280), np.uint8))
+        small = [self.point(i, 60+i*6, 0.) for i in range(4)]
+        self.assertFalse(head.visible(small[:3], 25, 1.))
+        self.assertTrue(head.visible(small, 25, 1.))
+        for size, step in [(20, 0), (60, 15), (20, 45)]:
+            points = [self.point(i, 60+i*step, 0., size) for i in range(5)]
+            self.assertFalse(head.visible(points, 25, 1.))
+
+    def test_registered_stop_slows_projection(self):
+        head = self.engine()
+        points = [self.point(i, 100+8*i) for i in range(4)]
+        linear, _ = head.predict(points, 25, 1., lambda *_: None)
+        slower, _ = head.predict(points, 25, 1., lambda *_: (-8., 0.))
+        self.assertLess(slower, linear)
+        self.assertGreaterEqual(slower, points[-1].x)
+
+    def test_frame_gaps_clear_pixel_history(self):
+        head = self.engine()
+        tracker = model.DaboisTracker(25, 320, flight=head)
+        with self.assertRaises(ValueError):
+            tracker.update([], 0)
+        for i in (0, 1, 4):
+            tracker.update([], i, gray=np.zeros((180, 320), np.uint8))
+        self.assertEqual(len(head.frames), 1)
+        self.assertEqual(len(head.blurred), 1)
+
+
+    def test_confirmation_resists_moving_clutter(self):
+        from dataclasses import replace
+
+        def clutter(i):
+            p = self.point(i, 60 + i*7, 0.)
+            return replace(p, evidence=replace(p.evidence, quality=.56, moving=.60))
+
+        history = [clutter(i) for i in range(5)]
+        # An old or absent confirmation cannot authorize a weak new track.
+        self.assertFalse(model.DaboisFlight.confirmed(history, math.inf, 25))
+        self.assertFalse(model.DaboisFlight.confirmed(history, 7, 25))
+        self.assertTrue(model.DaboisFlight.confirmed(history, 6, 25))
+        self.assertTrue(model.DaboisFlight.confirmed(history, 7, 30))
+
+    def test_confirmed_tiny_flight_and_confident_start(self):
+        points = [self.point(i, 60+i*7, 0.) for i in range(4)]
+        confirm = model.DaboisFlight.confirmed
+        self.assertFalse(confirm(points[:3], math.inf, 25))
+        self.assertTrue(confirm(points, math.inf, 25))
+        self.assertTrue(confirm([self.point(0, 60, .80)], math.inf, 25))
+
+    def test_stationary_predictions_skip_visual_correction(self):
+        from dataclasses import replace
+        head = self.engine()
+        head.residual = object()
+        pixels = np.zeros((40, 40), np.uint8)
+        points = [replace(self.point(i, 80), patch=pixels) for i in range(4)]
+        with patch.object(head, "_visual_delta") as update:
+            pred = head.predict(points, 25, 1., lambda *_: None)
+        update.assert_not_called()
+        np.testing.assert_allclose(pred, (80, 80))
+
+    def test_visual_correction_uses_only_the_last_four_positions(self):
+        from dataclasses import replace
+        head = self.engine()
+        head.residual = object()
+        points = [replace(self.point(i, 80+12*i), patch=np.zeros((36, 36), np.uint8)) for i in range(4)]
+        with patch.object(head, "_visual_delta", return_value=np.array([5., -5.])) as update:
+            pred = head.predict(points, 25, 1., lambda *_: None)
+        self.assertEqual([p.frame for p in update.call_args.args[0]], [0, 1, 2, 3])
+        np.testing.assert_allclose(pred, (180., 76.))
+
+    def test_trajectory_pixels_compare_fixed_locations(self):
+        head = self.engine()
+        for i in range(8):
+            image = np.zeros((72, 112), np.uint8)
+            image[34:38, 12+10*i:16+10*i] = 160
+            head.frames.append(image)
+        frames = [im.copy() for im in head.frames]
+        stack = head._flight_patches(np.array([84., 36.]), np.array([10., 0.]), 14.)
+        self.assertEqual(stack.shape, (16, 32, 32))
+        self.assertTrue(np.isfinite(stack).all())
+        self.assertTrue(np.all(stack[:, 14:18, 14:18].mean((1, 2)) > 1))
+        for original, frame in zip(frames, head.frames):
+            np.testing.assert_array_equal(original, frame)
+
+    def test_trajectory_weight_and_video_scale(self):
+        for scale in (1., .5):
+            head = self.engine()
+            head.frames.extend([np.zeros((160, 320), np.uint8)] * 8)
+            head.trajectory = object()
+            points = [self.point(i, (80+10*i)*scale, size=20*scale) for i in range(4)]
+            target = np.array([152., 80./scale])
+            with patch.object(head, "_trajectory_endpoint", return_value=target) as update:
+                result = head.predict(points, 25, scale, lambda *_: None)
+            update.assert_called_once()
+            np.testing.assert_allclose(result, target*scale)
+
+    def test_trajectory_requires_continuous_motion_and_history(self):
+        for count, indices, step, fps in [(7, range(4), 12, 25), (8, (0, 2, 3, 4), 12, 25),
+                                           (8, range(4), 1, 25), (8, range(4), 12, 60)]:
+            head = self.engine()
+            head.frames.extend([np.zeros((180, 320), np.uint8)] * count)
+            points = [self.point(i, 80+i*step) for i in indices]
+            original = head.predict(points, fps, 1., lambda *_: None)
+            head.trajectory = object()
+            with patch.object(head, "_trajectory_endpoint") as update:
+                actual = head.predict(points, fps, 1., lambda *_: None)
+            update.assert_not_called()
+            self.assertEqual(actual, original)
+
+    def test_forecast_partial_and_complete_exits(self):
+        center = model.DaboisFlight._visible_center
+        wh = np.array([20., 12.])
+        bounds = np.array([320., 180.])
+        for point, expected in [((120., 50.), (120., 50.)), ((-4., 80.), (3., 80.)),
+                                ((320., 178.), (315., 176.)), ((332., 0.), (332., 0.))]:
+            np.testing.assert_allclose(center(np.array(point), wh, bounds), expected)
 
 
 class DaboisTests(unittest.TestCase):

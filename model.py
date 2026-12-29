@@ -232,6 +232,435 @@ def suppress_overlapping(birds: list, iou_limit: float = 0.45) -> list:
 
 
 @dataclass(frozen=True)
+class _Evidence:
+    detector: float
+    presence: float
+    moving: float
+    quality: float
+    shape: tuple
+    body: tuple
+    velocity: tuple
+    correction: tuple
+
+
+class DaboisFlight:
+    """Per-video patch classifier, localizer and 0.20 s trajectory models."""
+
+    checksum = "471b9d239dbd02509293093e9d79f80b4d0a419b581513e1dfdf90b61dd32256"
+    patch_checksum = "218f611fa83154b3393acf67efcbc3eddb9baf47fc20e578d1cbdfa59e3e99f8"
+    previous_checksum = "76aa3bd443ea8f98a6ac90925ef465786ac72e49ebcd9ff498a6df609873413b"
+    residual = None
+    trajectory = None
+
+    def __init__(self, path):
+        import hashlib
+        import io
+        from pathlib import Path
+
+        data = Path(path).read_bytes()
+        if hashlib.sha256(data).hexdigest() not in (self.checksum, self.patch_checksum, self.previous_checksum):
+            raise ValueError("Unexpected daboisv1 flight weights")
+        import torch
+        from torch import nn
+
+        params = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+        layers = []
+        # Batch normalization was folded into these layers at export.
+        for a, b, stride in [(6, 16, 2), (16, 32, 2), (32, 32, 1), (32, 48, 2), (48, 48, 1)]:
+            layers.extend([nn.Conv2d(a, b, 3, stride, 1), nn.SiLU()])
+        layers.extend([nn.Flatten(), nn.Linear(1200, 96), nn.SiLU(), nn.Linear(96, 13)])
+        self.chips = nn.Sequential(*layers).eval().to(memory_format=torch.channels_last)
+        self.chips.load_state_dict(params["chips"])
+        self.residual = params.get("residual")
+        self.trajectory = params.get("trajectory")
+        self.centers = [t.numpy() for t in params["centers"]]
+        self.motion = [t.numpy() for t in params["motion"]]
+        self.frames = deque(maxlen=8)
+        self.blurred = deque(maxlen=8)
+
+    def _regions(self, gray, scale):
+        """Rank small local changes. A global change alone cannot propose birds."""
+        self.frames.append(gray)
+        now = cv2.GaussianBlur(gray, (3, 3), 0)
+        self.blurred.append(now)
+        if len(self.frames) < 3:
+            return []
+        dist = cv2.absdiff(now, self.blurred[-3])
+        for lag in (4, 7):
+            if len(self.frames) > lag:
+                dist = cv2.min(dist, cv2.absdiff(now, self.blurred[-1-lag]))
+        mask = cv2.threshold(dist, 16, 255, cv2.THRESH_BINARY)[1]
+        if cv2.countNonZero(mask) > .05 * gray.size:
+            return []
+        side = 2 * round(2 * scale) + 1
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((side, side), np.uint8))
+        ranked = []
+        for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, w, h = box = cv2.boundingRect(contour)
+            if min(w, h) < 3*scale or max(w, h) > 7*min(w, h) or not 5*scale <= max(w, h) <= 184*scale:
+                continue
+            area = cv2.contourArea(contour)
+            if area < max(10*scale*scale, w*h*.085):
+                continue
+            contrast = cv2.mean(dist[y:y+h, x:x+w])[0]
+            strength = (contrast - 6) * math.sqrt(area)
+            if strength > 20 * scale:
+                ranked.append((strength, box))
+        return [box for _, box in sorted(ranked, reverse=True)[:9]]
+
+    def _score(self, boxes, scale):
+        """Sample at native resolution around each proposal, using only current and past pixels."""
+        import torch
+
+        frames = [self.frames[-min(len(self.frames), lag+1)] for lag in (0, 1, 2, 4, 7)]
+        patches = np.empty((len(boxes), 5, 40, 40), np.uint8)
+        origins = np.empty((len(boxes), 3), np.float32)
+        for i, (x, y, w, h) in enumerate(boxes):
+            cx, cy = x + w/2, y + h/2
+            size = max(12*scale, w, h)
+            origins[i] = cx, cy, size
+            a = 2.2 * size / 40
+            matrix = np.float32([[a, 0, cx - 19.5*a], [0, a, cy - 19.5*a]])
+            for j, frame in enumerate(frames):
+                cv2.warpAffine(frame, matrix, (40, 40), dst=patches[i, j],
+                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+        with torch.inference_mode():
+            pixels = torch.from_numpy(patches).float()
+            current = pixels[:, :1]
+            diff = current - pixels[:, 1:]
+            features = torch.cat([current - current.mean((2, 3), True), diff, diff[:, 1:].abs().amin(1, True)], 1)
+            inputs = (features / 48).clamp(-3.5, 3.5).contiguous(memory_format=torch.channels_last)
+            raw = self.chips(inputs).numpy()
+        center, size = origins[:, :2], origins[:, 2:]
+        scores = 1 / (1 + np.exp(-np.clip(raw[:, [0, 5, 6]], -30, 30)))
+        xy = center + raw[:, 1:3] * size * .16
+        wh = size * np.exp(np.clip(raw[:, 3:5]*.38 - .32, -2., .8))
+        body = center + raw[:, 7:9] * (size * .16)
+        velocity = raw[:, 9:11] * (size * .45)
+        correction = raw[:, 11:13] * (size * .15)
+        return np.column_stack((scores, xy - wh/2, wh, body, velocity, correction)).tolist()
+
+    @staticmethod
+    def _blend(a, b, weight):
+        return tuple(p + weight*(q-p) for p, q in zip(a, b))
+
+    def candidates(self, birds, gray, scale):
+        motion = self._regions(gray, scale)
+        strong = [b for b in birds if b["conf"] >= .20 and min(b["bbox"][2:]) >= 2]
+        weak = [b for b in birds if .02 <= b["conf"] < .20 and min(b["bbox"][2:]) >= 2]
+        boxes = motion + [b["bbox"] for b in strong]
+        if not boxes:
+            return []
+        scored = self._score(boxes, scale)
+        proposals = []
+        for (x, y, w, h), row in zip(motion, scored):
+            p, moving, quality = row[:3]
+            if p >= .40 and quality >= .27:
+                geom = x-.45-.02*w, y-.45-.02*h, 1.04*w, 1.04*h
+                proposals.append((self._blend(geom, row[3:7], .70), row))
+
+        candidates = []
+
+        def add(box, evidence, source, conf, extra):
+            x, y, w, h = box
+            height, width = gray.shape
+            left, top = max(0., x), max(0., y)
+            w, h = min(x+w, width)-left, min(y+h, height)-top
+            if min(w, h) < 2:
+                return
+            p, moving, quality = evidence
+            value = conf
+            if source == "temporal":
+                # Subthreshold YOLO results can corroborate a patch, never start a track on their own.
+                conf = max((b["conf"] for b in weak if compute_iou(box, b["bbox"]) >= .25), default=0.)
+                value = p
+            features = _Evidence(conf, p, moving, quality, (w, h), tuple(extra[:2]),
+                                 tuple(extra[2:4]), tuple(extra[4:]))
+            candidates.append(dict(bbox=(left, top, w, h), conf=value, source=source, evidence=features))
+
+        for bird, row in zip(strong, scored[len(motion):]):
+            x, y, w, h = bird["bbox"]
+            p, moving, quality = row[:3]
+            geom = x+.45-.007*w, y+.45-.007*h, 1.014*w, 1.014*h
+            box = self._blend(geom, row[3:7], .34 if moving >= .25 and quality >= .35 else .068)
+            overlap, j = max(((compute_iou(box, b), j) for j, (b, _) in enumerate(proposals)), default=(0, None))
+            extra = row[7:]
+            if overlap >= .20:
+                other, pred = proposals.pop(j)
+                weight = .40 if pred[2] >= .48 else .20
+                box = self._blend(box, other, weight)
+                extra = self._blend(extra, pred[7:], weight)
+                p, moving, quality = map(max, zip(row[:3], pred[:3]))
+            add(box, (p, moving, quality), "fused" if overlap >= .20 else "detector", bird["conf"], extra)
+        for box, row in proposals:
+            if row[0] >= .56 and row[1] >= .20 and row[2] >= .34:
+                add(box, row[:3], "temporal", 0., row[7:])
+        kept = []
+        for b in sorted(candidates, key=lambda b: -(b["evidence"].detector + .1*b["evidence"].presence)):
+            if all(compute_iou(b["bbox"], a["bbox"]) < .34 for a in kept):
+                kept.append(b)
+        return kept
+
+    def visible(self, history, fps, scale):
+        """Allow rapid confirmation from YOLO. Independent tiny proposals require sustained travel."""
+        last = history[-1]
+        score = last.evidence.detector
+        if score >= .63:
+            return True
+        if len(history) < 2 or last.frame - history[-2].frame > .12 * fps:
+            return False
+        best = max(p.evidence.detector for p in history)
+        if score >= .20 and best >= (.57 if last.size < 32*scale else .45):
+            return True
+        if len(history) < 3 or last.frame - history[-3].frame > .20 * fps:
+            return False
+        recent = history[-5:]
+        span = last.frame - recent[0].frame
+        distance = math.hypot(last.x-recent[0].x, last.y-recent[0].y)
+        size = sum(p.size for p in recent) / len(recent)
+        if distance < max(9*scale, .48*size):
+            return False
+        anchors = [p for p in history if p.evidence.detector >= .20]
+        supported = len(anchors) >= 2 and best >= .40
+        if supported and score >= .20:
+            return True
+        height, width = self.frames[-1].shape
+        if min(last.x, last.y, width-last.x, height-last.y) < max(12*scale, .55*size):
+            return False
+        ev = last.evidence
+        if supported and last.frame - anchors[-1].frame <= .16*fps:
+            if ev.presence > .68 and ev.quality > .36 and ev.moving > .25:
+                return True
+        count = len(recent)
+        motion = sum(p.evidence.moving for p in recent) / count
+        presence = sum(p.evidence.presence for p in recent) / count
+        quality = sum(p.evidence.quality for p in recent) / count
+        corroborated = sum(p.evidence.detector >= .02 for p in recent) >= 3
+        if (corroborated and last.frame - history[-3].frame <= .16*fps
+                and motion >= .60 and quality >= .52 and presence >= .85 and distance >= max(13*scale, .6*size)):
+            return True
+        tiny = (count >= 4 and size <= 30*scale and last.size <= 43.5*scale
+                and distance <= 1.24*size*span*25/fps)
+        return (tiny or best >= .52) and motion >= .54 and presence >= .86 and quality >= .55
+
+    @staticmethod
+    def _residual(weights, inputs):
+        # Evaluate the five small regression heads together. Each votes for a correction
+        # to the least-squares projection in canonical left/right coordinates.
+        z = np.clip(inputs, -4., 4.)
+        for layer in (0, 2, 4):
+            z = np.einsum("...ij,...j->...i", weights[layer], z) + weights[layer+1]
+            if layer < 4:
+                z = z / (1 + np.exp(-np.clip(z, -50., 50.)))
+        return np.clip(z, -1.8, 1.8).mean(axis=0)
+
+    @staticmethod
+    def confirmed(history, gap, fps):
+        """Require corroboration at track birth or after a long absence."""
+        if gap <= .24*fps:
+            return True
+        evidence = [p.evidence for p in history[-5:]]
+        if evidence[-1].detector >= .70:
+            return True
+        scores = [p.detector for p in evidence]
+        quality = [p.quality for p in evidence]
+        if max(quality) > .20 and (max(scores) >= .58 or sum(s >= .20 for s in scores) >= 3):
+            return True
+        n = len(evidence)
+        if n == 5 and min(scores) >= .20 and max(p.presence for p in evidence) > .04:
+            return True
+        if n < 4:
+            return False
+        if sum(quality) >= .635*n and sum(p.moving for p in evidence) >= .74*n:
+            return True
+        # A small bird can cross the scene without a strong single-frame detection.
+        return (all(p.presence > .80 and p.moving > .60 for p in evidence[-4:])
+                and max(quality[-4:]) > .74)
+
+    @staticmethod
+    def _ensemble(layers, patches, features):
+        """Run the independent patch networks together, one convolution group each."""
+        import torch
+        from torch.nn import functional as F
+
+        groups = layers[-1][0].shape[0]
+        with torch.inference_mode():
+            z = torch.from_numpy(patches).unsqueeze(0)
+            for i, (weights, bias) in enumerate(layers[:4]):
+                z = F.silu(F.conv2d(z, weights, bias, stride=2 if i < 3 else 1, padding=1, groups=groups))
+            z = z.reshape(groups, -1)
+            for i, (weights, bias) in enumerate(layers[4:]):
+                z = torch.bmm(weights, z.unsqueeze(-1)).squeeze(-1) + bias
+                if i < 3:
+                    z = F.silu(z)
+                if i == 0:
+                    values = torch.tensor(features, dtype=z.dtype)
+                    z = torch.cat((values.expand(groups, -1), z), dim=1)
+            return z.numpy()
+
+    def _flight_patches(self, center, step, side):
+        """Compare aligned patches against the same location at other times."""
+        def crop(lag, xy, size):
+            tile = cv2.getRectSubPix(self.frames[-1-lag], (size, size), tuple(xy))
+            return cv2.resize(tile, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+        wide, near, common = [], [], []
+        for lag in range(7, -1, -1):
+            xy = center - lag*step
+            size = max(24, round(side*2.6))
+            wide.append(crop(lag, xy, size) - crop(7 if lag < 4 else 0, xy, size))
+            if lag < 4:
+                size = max(18, round(side*2))
+                now = crop(lag, xy, size)
+                first = now - crop(7, xy, size)
+                second = now - crop(3 if lag < 2 else 0, xy, size)
+                near.append(first)
+                # Keep changes supported by both comparison frames.
+                common.append(np.sign(first)*np.minimum(abs(first), abs(second))*(first*second > 0))
+        x = np.stack(wide + near + common)
+        x = (x-x.mean((1, 2), keepdims=True))/(x.std((1, 2), keepdims=True)+10)
+        return x.clip(-5, 5)
+
+    @staticmethod
+    def _visible_center(projected, wh, bounds):
+        """Predict the visible box center for partial exits. Preserve complete exits."""
+        left, right = projected-wh/2, projected+wh/2
+        if np.all(right > 0) and np.all(left < bounds):
+            return (np.maximum(left, 0) + np.minimum(right, bounds))/2
+        return projected
+
+    def _trajectory_endpoint(self, features, body, xy, wh, v, unit, sign, base, fps, scale):
+        step = v*(25/fps)
+        center = body.mean(axis=0) + 1.5*step
+        side = np.clip(wh.max(axis=1).mean(), 14., 96.) * scale
+        x = self._flight_patches(center*scale, step*scale, side)
+        if sign[0] < 0:
+            x = x[:, :, ::-1]
+        # Four wide models refine the initial fit. Three close models refine
+        # straight-line travel. Give each set the same weight.
+        batch = np.concatenate([x[:8]]*4 + [x[8:]]*3)
+        offset = self._ensemble(self.trajectory, batch, features)*sign*unit
+        wide = base + offset[:4].mean(axis=0)
+        near = xy[-1] + 5*v + offset[4:].mean(axis=0)
+        return (wide+near)/2
+
+    @staticmethod
+    def _flight_features(points, times, xy, wh, body, flow, forecast, scale):
+        def velocity(pos):
+            t = times[-len(pos):]
+            dt = t - t.mean()
+            return dt @ pos / (dt @ dt)
+
+        v = velocity(body)
+        rate = math.hypot(*v)
+        side = np.clip(wh.max(axis=1).mean(), 12., 110.)
+        unit = np.clip(.54*side + .65*rate, 15., 70.)
+        # Reflect leftward flight in both the pixels and the numerical features.
+        sign = np.array([-1. if v[0] < 0 else 1., 1.])
+        feat = [v*sign/30, v*sign/max(rate, 4.), [rate/side, side/45, rate/25],
+                (forecast-xy[-1]-5*v)*sign/unit]
+        for pos in (body, xy+flow):
+            for n in (2, 3, 4):
+                feat.append((velocity(pos[-n:])-v)*sign*5/unit)
+        estimates = np.array([p.evidence.velocity for p in points])/scale
+        change = np.array([p.evidence.correction for p in points])/scale
+        feat.extend([(wh/side-.7).ravel(), ((body-xy)*sign*10/side).ravel(),
+                     ((estimates-v)*sign*2/side).ravel(), (change*sign*8/side).ravel(),
+                     np.array([(p.evidence.moving, p.evidence.quality) for p in points]).ravel()-.5])
+        return np.concatenate(feat).clip(-3, 3), v, unit, sign
+
+    def _visual_delta(self, points, features, unit, sign):
+        chips = []
+        for p in points:
+            r = int(.08*len(p.patch))
+            crop = p.patch[r:-r, r:-r] if r else p.patch
+            chips.append(cv2.resize(crop, (32, 32)))
+        x = np.asarray(chips, dtype=np.float32)
+        x = (x-x.mean((1, 2), keepdims=True))/(x.std((1, 2), keepdims=True)+12)
+        if sign[0] < 0:
+            x = x[:, :, ::-1].copy()
+        patches = np.tile(x, (5, 1, 1))
+        return self._ensemble(self.residual, patches, features).mean(0)*sign*unit
+
+    def predict(self, points, fps, scale, flow_offset):
+        """Two complementary fits: registered centers and learned body motion."""
+        # Work in 1280-wide, 25 Hz reference units. Gaps use elapsed video time.
+        last = points[-1]
+        times = np.array([(p.frame-last.frame)*25/fps for p in points])
+        dt = times - times.mean()
+        slope = dt / (dt @ dt)
+        xy = np.array([(p.x, p.y) for p in points]) / scale
+        wh = np.array([p.evidence.shape for p in points]) / scale
+        body = np.array([p.evidence.body for p in points]) / scale
+        flow = np.zeros_like(xy)
+        for i, p in enumerate(points[:-1]):
+            delta = flow_offset(p.patch, last.patch)
+            if delta is not None:
+                flow[i] = -np.asarray(delta)/scale
+        span = max(10., wh.max(1).mean())
+        side = np.clip(span, 12., 90.)
+        speed = np.linalg.norm(slope @ xy)
+
+        def fit(pos, visual):
+            v = slope @ pos
+            rate = math.hypot(*v)
+            sign = np.array([-1 if v[0] < 0 else 1, 1])
+            steps = np.diff(pos, axis=0) / np.diff(times)[:, None]
+            dv = (steps-v)*sign / (.16*side + .08*rate)
+            inputs = [v*sign/32, [rate/side], v*sign/max(6, rate), [side/50], (wh/side-.7).ravel(), dv.ravel()]
+            weights = self.centers
+            if visual:
+                weights = self.motion
+                change = np.array([p.evidence.correction for p in points]) / scale
+                velocity = np.array([p.evidence.velocity for p in points]) / scale
+                moving = np.array([p.evidence.moving for p in points])
+                inputs.extend([(8*(xy-body)*sign/span).ravel(), (7*change*sign/span).ravel(),
+                               2*(moving-.6), ((velocity-v)*sign/(.35*span)).ravel()])
+            unit = np.clip(.6*side + .75*rate, 15., 75.)
+            delta = self._residual(weights, np.concatenate(inputs)) * unit * sign
+            if visual:
+                return pos[-1] + 5*v + delta
+            gain = np.clip((rate-2)/5, 0., 1.)
+            return pos[-1] + (5*v + gain*delta)*(.35 + .65*gain)
+
+        registered = xy + .9*flow if speed < 4.5 else .75*body + .25*(xy+flow)
+        forecast = fit(registered, False)
+        if speed > 2:
+            visual = fit(.75*body + .25*xy, True)
+            forecast += .5*min(1., (speed-2)/3)*(visual-forecast)
+        # Brake near a landing when the latest registered position barely moved.
+        step = np.linalg.norm(xy[-1] - xy[-2] - flow[-2]) / (-times[-2])
+        if speed < 20 and step < 4:
+            forecast = xy[-1] + (forecast-xy[-1])*(.35 + .65*step/4)
+        travel = math.dist(forecast, xy[-1])
+        # Motion below a body length can come from wing and box jitter.
+        # Phase in the correction over the next body length at the reference scale.
+        extent = np.clip(span, 14., 80.)
+        onset = max(16., extent)
+        if travel <= 16 or (self.residual is None and self.trajectory is None):
+            return tuple(float(x) for x in forecast*scale)
+        base = forecast.copy()
+        features, velocity, unit, sign = self._flight_features(points, times, xy, wh, body, flow, base, scale)
+        if self.residual is not None and travel > onset and all(p.patch is not None for p in points):
+            weight = .8*min(1., (travel-onset)/extent)
+            forecast += weight*self._visual_delta(points, features, unit, sign)
+
+        # Use the eight-frame model only for moving birds and continuous footage.
+        # This branch changes neither association nor the decision to start a track.
+        distance = math.dist(forecast, xy[-1])
+        if (self.trajectory is not None and distance > 16 and len(self.frames) == 8
+                and 24 <= fps <= 30 and points[-1].frame - points[0].frame == 3
+                and math.hypot(*velocity) > .65):
+            endpoint = self._trajectory_endpoint(features, body, xy, wh, velocity, unit, sign, base, fps, scale)
+            # Large birds benefit more from the local patch fit.
+            weight = min(1., (distance-16)/24)*min(1., (40/min(span, 96.))**2)
+            forecast += weight*(endpoint-forecast)
+            bounds = np.array(self.frames[-1].shape[::-1])/scale
+            forecast = self._visible_center(forecast, wh[-1], bounds)
+        return tuple(float(x) for x in forecast*scale)
+
+
+@dataclass(frozen=True)
 class _Sighting:
     frame: int
     x: float
@@ -239,6 +668,7 @@ class _Sighting:
     size: float
     confidence: float
     patch: np.ndarray = field(default=None, repr=False, compare=False)
+    evidence: _Evidence = None
 
 
 class DaboisTracker:
@@ -248,11 +678,13 @@ class DaboisTracker:
     lead_seconds = 0.20
     _reject = 1e6
 
-    def __init__(self, fps, width=1280):
+    def __init__(self, fps, width=1280, *, flight=None):
         if not math.isfinite(fps) or fps <= 0 or width <= 0:
             raise ValueError("Expected a positive frame rate and width")
         self.fps = fps
         self.scale = width / 1280
+        self.flight = flight
+        self.last_visible = {}
         self.gray = deque(maxlen=10)
         self.tracks = {}
         self.next_id = 1
@@ -416,16 +848,34 @@ class DaboisTracker:
                     or ratio > 2 or distance > .25 * gate):
                 return self._reject
             penalty = .55
+        if self.flight is not None:
+            if bird["source"] == "temporal":
+                p = bird["evidence"].presence
+                if len(history) >= 2 and p < .84:
+                    if math.hypot(dx-vx*step, dy-vy*step) > max(24*s, 1.1*last.size):
+                        return self._reject
+                penalty += .32 + .15*(1-p)
+            if len(history) < 2:
+                penalty += .12
         return distance / gate + .28 * math.log(ratio) + 3 * dt + penalty
 
     def update(self, birds, index, regions=(), *, associations=None, gray=None):
         """Associate suppressed detector boxes and optional foreground observations."""
         if type(index) is not int or index <= self.index:
             raise ValueError("Expected increasing, nonnegative frame numbers")
+        if self.flight is None:
+            candidates = list(self._candidates(birds, regions))
+        else:
+            if gray is None or gray.ndim != 2 or gray.dtype != np.uint8:
+                raise ValueError("Flight inference requires an 8-bit grayscale image")
+            if self.index + 1 != index or (self.flight.frames and self.flight.frames[-1].shape != gray.shape):
+                self.flight.frames.clear()
+                self.flight.blurred.clear()
+            candidates = self.flight.candidates(birds, gray, self.scale)
         self.index = index
         self.tracks = {k: h for k, h in self.tracks.items() if index - h[-1].frame <= .5 * self.fps}
+        self.last_visible = {k: i for k, i in self.last_visible.items() if k in self.tracks}
         ids = list(self.tracks)
-        candidates = list(self._candidates(birds, regions))
         matches = {}
         if ids and candidates:
             cost = np.array([[self._cost(self.tracks[k], b) for b in candidates] for k in ids])
@@ -446,7 +896,8 @@ class DaboisTracker:
             box = bird["bbox"]
             x, y = bbox_center(box)
             size = max(box[2:])
-            last = _Sighting(index, x, y, size, bird["conf"], self._patch(gray, x, y, size))
+            last = _Sighting(index, x, y, size, bird["conf"], self._patch(gray, x, y, size),
+                             bird.pop("evidence", None))
             history.append(last)
             del history[:-12]
             bird["track_id"] = key
@@ -454,25 +905,39 @@ class DaboisTracker:
                 associations.append(bird)
 
             recent = [p for p in history if index - p.frame <= .32 * self.fps]
-            strong = max(p.confidence for p in recent) >= .45
-            repeated = len(recent) >= 2 and index - recent[-2].frame <= .12 * self.fps
-            travel = math.hypot(last.x - recent[0].x, last.y - recent[0].y)
-            moving = len(recent) >= 3 and travel > max(10 * self.scale, .5 * last.size)
-            if last.confidence < .60 and not (repeated and (strong or moving)):
-                continue
+            if self.flight is not None:
+                if not self.flight.visible(recent, self.fps, self.scale):
+                    continue
+                gap = index - self.last_visible.get(key, -math.inf)
+                if not self.flight.confirmed(recent, gap, self.fps):
+                    continue
+                self.last_visible[key] = index
+            else:
+                strong = max(p.confidence for p in recent) >= .45
+                repeated = len(recent) >= 2 and index - recent[-2].frame <= .12 * self.fps
+                travel = math.hypot(last.x - recent[0].x, last.y - recent[0].y)
+                moving = len(recent) >= 3 and travel > max(10 * self.scale, .5 * last.size)
+                if last.confidence < .60 and not (repeated and (strong or moving)):
+                    continue
             if len(recent) >= 3:
-                (vx, vy), points = self._forecast_velocity(recent[-5:])
                 lead = self.fps * self.lead_seconds
-                bird["forecast"] = (last.x + vx * lead, last.y + vy * lead)
+                if self.flight is not None and len(recent) >= 4:
+                    points = recent[-4:]
+                    bird["forecast"] = self.flight.predict(points, self.fps, self.scale, self._flow_offset)
+                else:
+                    (vx, vy), points = self._forecast_velocity(recent[-5:])
+                    bird["forecast"] = (last.x + vx * lead, last.y + vy * lead)
                 bird["observations"] = [p.frame for p in points]
                 bird["horizon"] = lead
             visible.append(bird)
         return visible
 
     def process(self, detector, frame):
-        birds = find_birds(detector, False, frame, pilot_size=832, pilot_confidence=self.floor)
+        minimum = .02 if self.flight is not None else self.floor
+        birds = find_birds(detector, False, frame, pilot_size=832, pilot_confidence=minimum)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        return self.update(suppress_overlapping(birds), self.index + 1, self.foreground(gray), gray=gray)
+        regions = () if self.flight is not None else self.foreground(gray)
+        return self.update(suppress_overlapping(birds), self.index + 1, regions, gray=gray)
 
 
 def vote_label(votes: dict, bird: dict) -> dict:
