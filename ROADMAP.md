@@ -8,6 +8,12 @@ Run `python testing.py --compare stock.json candidate.json` on two new screened 
 
 67 tests passed. Synthetic CLI check only: with 10 labels across three groups (two positive), recall rose from 4/10 to 6/10 with two extra unmatched detections. One group improved, one worsened. The camera bootstrap interval spanned −50 to +37.5 percentage points. This checks the calculation, not model performance.
 
+## December 29 — what did the second crop change?
+
+The crop replay now reports `second_crop` transitions from compact to selective. Check newly enclosed labels separately from those already inside the first crop and those outside both. Count losses as well as recoveries: merging can change matches. A remaining miss inside a crop needs a detector or merge review.
+
+82 tests passed. In a synthetic 1280×720 mask with two motion regions and scripted matches, the second window enclosed two more labels: one recovered, one still missed. One miss stayed outside both windows. A separate mock replay counted two extra calls including an empty frame. No trained detector or field footage was used. Next, measure recoveries minus losses and extra unmatched detections per additional call on screened footage.
+
 ## Next
 
 1. Verify private checkpoint hashes and training manifests. On unseen development cameras compare stock and candidate weights with full, compact and selective crops. Separate missed coverage from missed enclosed birds.
