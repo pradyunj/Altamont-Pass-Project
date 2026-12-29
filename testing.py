@@ -447,6 +447,23 @@ def match_boxes(birds, boxes, windows=None, sizes=None, *, baseline=None, breakd
     return (*counts, covered(boxes, windows), covered((boxes[i] for i in remaining), windows))
 
 
+def second_crop_effect(rows, boxes, windows, before, after):
+    """Count label transitions only on frames that paid for a second crop."""
+    for i, box in enumerate(boxes):
+        if covered([box], windows[:1]):
+            region = "already_enclosed"
+        elif covered([box], windows[1:]):
+            region = "newly_enclosed"
+        else:
+            region = "outside"
+        counts = rows.setdefault(region, dict(recovered=0, still_missed=0, lost=0, retained=0))
+        if i in before:
+            outcome = "still_missed" if i in after else "recovered"
+        else:
+            outcome = "lost" if i in after else "retained"
+        counts[outcome] += 1
+
+
 def single_window(mask, *, second: bool = False) -> list:
     height, width = mask.shape
     side = min(320, height, width)
@@ -915,6 +932,7 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
         return find_birds(detector, coco, image)
 
     methods = ("full", "compact", "selective")
+    effects = {}
     breakdown = {key: {} for key in methods}
     calls = dict.fromkeys(methods, 0)
     rows = []
@@ -955,6 +973,12 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
                         baseline = unmatched_labels(birds, boxes)
                     result = match_boxes(birds, boxes, crops, baseline=baseline,
                                          breakdown=breakdown[key] if n else None)
+                    if len(windows) == 2:
+                        if key == "compact":
+                            compact_misses = unmatched_labels(birds, boxes)
+                        elif key == "selective":
+                            second_crop_effect(effects, boxes, windows, compact_misses,
+                                               unmatched_labels(birds, boxes))
                     counts[key] += result[:3]
                     calls[key] += len(crops)
                 frames += 1
@@ -971,6 +995,8 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
     report = dict(clips=len(rows), frames=frames, stride=stride, sha256=digest,
                   confidence=config.CONFIDENCE_THRESHOLD if coco else config.DETECTOR_CONFIDENCE,
                   selective_vs_compact=paired_clip_gain(rows, "selective", "compact"))
+    report["second_crop"] = dict(calls=calls["selective"] - calls["compact"],
+                                 transitions=effects)
     report["sample_sha256"] = sample_hash.hexdigest()
     report["source_screened"] = eligible is not None
     if eligible is not None:
@@ -1353,6 +1379,16 @@ class SingleWindowTests(unittest.TestCase):
             "16to31": {"labels": 1, "misses": 0},
             "32plus": {"labels": 1, "misses": 1},
         })
+
+    def test_second_crop_overlap_and_partial_coverage(self):
+        boxes = [(x, 0, x + 10, 10) for x in (10, 25, 40, 55)]
+        rows = {}
+        second_crop_effect(rows, boxes, [(0, 0, 30, 20), (10, 0, 60, 20)],
+                           {1, 2}, {0, 2})
+        self.assertEqual(rows["already_enclosed"]["lost"], 1)
+        self.assertEqual(rows["newly_enclosed"]["recovered"], 1)
+        self.assertEqual(rows["newly_enclosed"]["still_missed"], 1)
+        self.assertEqual(rows["outside"]["retained"], 1)
 
     def test_enclosed_vs_outside_match_breakdown(self):
         boxes = [(x, 0, x + 10, 10) for x in (0, 20, 40, 60)]
@@ -1757,6 +1793,8 @@ class CropTests(unittest.TestCase):
                  patch(__name__ + "._load_detector", return_value=(None, False)), \
                  patch(__name__ + ".find_birds", side_effect=[[], [], [hit]] * 2):
                 result = replay_crops(folder, weights, stride=2)
+            self.assertEqual(result["second_crop"]["calls"], 2)
+            self.assertEqual(result["second_crop"]["transitions"]["newly_enclosed"]["recovered"], 1)
             self.assertEqual(result["compact"]["fn"], 1)
             self.assertEqual(result["selective"]["tp"], 1)
             self.assertEqual(result["selective_vs_compact"]["extra_unmatched"], 1)
