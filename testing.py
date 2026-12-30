@@ -447,6 +447,15 @@ def match_boxes(birds, boxes, windows=None, sizes=None, *, baseline=None, breakd
     return (*counts, covered(boxes, windows), covered((boxes[i] for i in remaining), windows))
 
 
+def crop_return(rows, calls):
+    """Marginal matches per additional inference, including empty frames."""
+    deltas = [row["selective"] - row["compact"] for row in rows]
+    hits, unmatched, _ = map(int, sum(deltas))
+    return dict(calls=calls, net_hits=hits, extra_unmatched=unmatched,
+                net_hits_per_100_calls=100 * hits / calls if calls else None,
+                extra_unmatched_per_100_calls=100 * unmatched / calls if calls else None)
+
+
 def second_crop_effect(rows, boxes, windows, before, after):
     """Count label transitions only on frames that paid for a second crop."""
     for i, box in enumerate(boxes):
@@ -938,6 +947,7 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
     rows = []
     frames = 0
     grouped = {}
+    camera_calls = {}
     membership = []
     sample_hash = hashlib.sha256()
     samples_by_clip = annotations(folder, stride, eligible=eligible)
@@ -945,6 +955,7 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
         video = folder / (clip + ".mp4")
         if not video.is_file():
             raise FileNotFoundError(video)
+        previous_calls = calls["selective"] - calls["compact"]
         sample_hash.update(json.dumps(clip).encode())
         cap = cv2.VideoCapture(str(video.resolve()))
         counts = {key: np.zeros(3, dtype=int) for key in methods}
@@ -986,7 +997,10 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
             cap.release()
         rows.append(counts)
         if eligible is not None:
-            membership.append(eligible[clip])
+            camera = eligible[clip]
+            membership.append(camera)
+            added = calls["selective"] - calls["compact"] - previous_calls
+            camera_calls[camera] = camera_calls.get(camera, 0) + added
             totals = grouped.setdefault(eligible[clip], {k: np.zeros(3, dtype=int) for k in methods})
             for key in methods:
                 totals[key] += counts[key]
@@ -995,11 +1009,14 @@ def replay_crops(folder: Path, weights: Path, stride: int = 1, *, sources=None, 
     report = dict(clips=len(rows), frames=frames, stride=stride, sha256=digest,
                   confidence=config.CONFIDENCE_THRESHOLD if coco else config.DETECTOR_CONFIDENCE,
                   selective_vs_compact=paired_clip_gain(rows, "selective", "compact"))
-    report["second_crop"] = dict(calls=calls["selective"] - calls["compact"],
-                                 transitions=effects)
+    marginal = crop_return(rows, calls["selective"] - calls["compact"])
+    marginal["transitions"] = effects
+    report["second_crop"] = marginal
     report["sample_sha256"] = sample_hash.hexdigest()
     report["source_screened"] = eligible is not None
     if eligible is not None:
+        marginal["by_camera"] = [crop_return([row], camera_calls[camera])
+                                 for camera, row in grouped.items()]
         gain = paired_clip_gain(list(grouped.values()), "selective", "compact")
         positive = sum(row["full"][0] + row["full"][2] > 0 for row in grouped.values())
         # Number cameras by first sampled clip, independent of local camera names.
@@ -1379,6 +1396,15 @@ class SingleWindowTests(unittest.TestCase):
             "16to31": {"labels": 1, "misses": 0},
             "32plus": {"labels": 1, "misses": 1},
         })
+
+    def test_second_crop_cost_includes_losses_and_empty_frames(self):
+        lost = dict(compact=np.array([1, 0, 0]), selective=np.array([0, 0, 1]))
+        quiet = dict(compact=np.array([0, 1, 0]), selective=np.zeros(3, dtype=int))
+        result = crop_return([lost, quiet], 4)
+        self.assertEqual(result["net_hits_per_100_calls"], -25)
+        self.assertEqual(result["extra_unmatched_per_100_calls"], -25)
+        same = dict(compact=quiet["compact"], selective=quiet["compact"])
+        self.assertIsNone(crop_return([same], 0)["net_hits_per_100_calls"])
 
     def test_second_crop_overlap_and_partial_coverage(self):
         boxes = [(x, 0, x + 10, 10) for x in (10, 25, 40, 55)]
@@ -1777,6 +1803,10 @@ class CropTests(unittest.TestCase):
             weights = folder / "mock.pt"
             weights.write_bytes(b"mock")
             (folder / "sample.mp4").touch()
+            sources = folder / "sources.csv"
+            sources.write_text("clip,split,camera,sha256\n"
+                               f"other,train,a,{'1' * 64}\n"
+                               f"sample,development,b,{hashlib.sha256(b'').hexdigest()}\n")
             mask = np.zeros((360, 960), np.uint8)
             mask[170:190, 150:170] = 255
             mask[170:189, 791:810] = 255
@@ -1792,8 +1822,12 @@ class CropTests(unittest.TestCase):
             with patch.object(cv2, "VideoCapture", return_value=cap), \
                  patch(__name__ + "._load_detector", return_value=(None, False)), \
                  patch(__name__ + ".find_birds", side_effect=[[], [], [hit]] * 2):
-                result = replay_crops(folder, weights, stride=2)
+                result = replay_crops(folder, weights, stride=2, sources=sources,
+                                      expected_sha=hashlib.sha256(b"mock").hexdigest())
+            self.assertEqual(result["second_crop"]["by_camera"][0]["calls"], 2)
             self.assertEqual(result["second_crop"]["calls"], 2)
+            self.assertEqual(result["second_crop"]["net_hits_per_100_calls"], 50)
+            self.assertEqual(result["second_crop"]["extra_unmatched_per_100_calls"], 50)
             self.assertEqual(result["second_crop"]["transitions"]["newly_enclosed"]["recovered"], 1)
             self.assertEqual(result["compact"]["fn"], 1)
             self.assertEqual(result["selective"]["tp"], 1)
