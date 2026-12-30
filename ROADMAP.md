@@ -14,6 +14,12 @@ The crop replay now reports `second_crop` transitions from compact to selective.
 
 82 tests passed. In a synthetic 1280×720 mask with two motion regions and scripted matches, the second window enclosed two more labels: one recovered, one still missed. One miss stayed outside both windows. A separate mock replay counted two extra calls including an empty frame. No trained detector or field footage was used. Next, measure recoveries minus losses and extra unmatched detections per additional call on screened footage.
 
+## December 30 — second crop cost
+
+Screened replays now report net label matches and unmatched predictions per 100 extra calls, pooled and by anonymous camera group. Empty frames count. Zero calls give no rate. These are inference counts, not elapsed time or warning episodes.
+
+83 tests passed. Synthetic counts: one camera gained four matches in 10 calls; another lost one in 90. Pooling gave three net matches and three additional unmatched predictions per 100 calls, hiding the loss on the busier camera. No public video or field results today. Check both rates by camera before choosing a crop policy, then measure wall time separately.
+
 ## Next
 
 1. Verify private checkpoint hashes and training manifests. On unseen development cameras compare stock and candidate weights with full, compact and selective crops. Separate missed coverage from missed enclosed birds.
