@@ -2,6 +2,7 @@ import math
 import os
 from collections import deque
 from dataclasses import dataclass, field, replace
+from statistics import median
 
 import cv2
 import numpy as np
@@ -213,6 +214,117 @@ def outside_ignore_regions(birds: list, regions=None) -> list:
 def bbox_center(bbox):
     x, y, w, h = bbox
     return x + w / 2.0, y + h / 2.0
+
+
+@dataclass(frozen=True)
+class FlightScale:
+    """Pinhole approximation for a fixed, rectilinear camera with square pixels.
+
+    size_cm is the assumed physical length corresponding to the median longer
+    box side in the image plane. It need not equal a bird's full wingspan.
+    """
+    width: int
+    height: int
+    focal_px: float
+    size_cm: float = None
+    depth_m: float = None
+
+    @classmethod
+    def camera(cls, width, height, *, size_cm=None, depth_m=None, hfov_deg=None, reference=None):
+        if (hfov_deg is None) == (reference is None):
+            raise ValueError("Provide either a horizontal field of view or a reference object")
+        if reference is not None:
+            # A front-facing reference at known optical depth, at this resolution.
+            cm, meters, pixels = reference
+            if not all(math.isfinite(x) and x > 0 for x in reference) or pixels > width:
+                raise ValueError("Expected positive reference width (cm), depth (m) and visible width (px)")
+            focal = pixels * meters * 100 / cm
+        else:
+            if not 0 < hfov_deg < 180:
+                raise ValueError("Horizontal field of view must be between 0 and 180 degrees")
+            focal = width / (2 * math.tan(math.radians(hfov_deg) / 2))
+        return cls(width, height, focal, size_cm, depth_m)
+
+    def __post_init__(self):
+        if (self.size_cm is None) == (self.depth_m is None):
+            raise ValueError("Provide either an assumed bird size or a known plane depth")
+        size = self.size_cm if self.size_cm is not None else self.depth_m
+        if not all(math.isfinite(v) and v > 0 for v in (self.width, self.height, self.focal_px, size)):
+            raise ValueError("Frame dimensions, focal length and scale must be positive and finite")
+
+    def position(self, center, span_px):
+        # Slant range and optical-axis depth differ near the image edges.
+        if not math.isfinite(span_px) or span_px <= 0:
+            raise ValueError("Expected a positive apparent size")
+        meters_per_px = self.depth_m / self.focal_px if self.depth_m else self.size_cm / (100 * span_px)
+        depth = meters_per_px * self.focal_px
+        x, y = center
+        radius = math.hypot(x-self.width/2, y-self.height/2)
+        return meters_per_px, depth, math.hypot(depth, radius*meters_per_px)
+
+
+class FlightMeasurements:
+    """Read-only measurement of displayed tracks in video time, independent of association."""
+
+    def __init__(self, camera):
+        self.camera = camera
+        self.histories = {}
+        self.last_time = None
+
+    def measure(self, time_s, birds):
+        if not math.isfinite(time_s) or time_s < 0 or (self.last_time is not None and time_s <= self.last_time):
+            raise ValueError("Expected one update per frame with increasing source times")
+        self.last_time = time_s
+        self.histories = {key: h for key, h in self.histories.items() if time_s-h[-1][0] <= .12+1e-9}
+        return [self._estimate(time_s, bird) for bird in birds]
+
+    def _estimate(self, t, bird):
+        cam = self.camera
+        key = bird["track_id"]
+        x, y, w, h = bird["bbox"]
+        if not all(map(math.isfinite, (x, y, w, h))) or min(w, h) <= 0:
+            raise ValueError("Invalid bird box")
+        if min(x, y, cam.width-x-w, cam.height-y-h) <= 1 or max(w, h) < 8:
+            self.histories.pop(key, None)
+            return dict(scale_status="edge or tiny box")
+        cx, cy = bbox_center(bird["bbox"])
+        history = self.histories.setdefault(key, deque(maxlen=48))
+        history.append((t, cx, cy, max(w, h)))
+        while t-history[0][0] > .40+1e-9:
+            history.popleft()
+        if len(history) < 3 or t-history[0][0] < .08-1e-9:
+            return dict(scale_status="collecting observations")
+
+        spans = [p[3] for p in history]
+        size = median(spans)
+        scatter = median(abs(s-size) for s in spans)/size
+        result = dict(span_px=size, span_mad_fraction=scatter)
+        if cam.size_cm and scatter > .25:
+            return dict(result, scale_status="unstable apparent size")
+        status = "assumed bird size" if cam.size_cm else "known depth"
+        if cam.size_cm and max(spans)/min(spans) > 1.75:
+            status += " (variable silhouette)"
+        scale, depth, distance = cam.position((cx, cy), size)
+        result.update(scale_status=status, meters_per_px=scale, depth_m=depth, range_m=distance)
+
+        # Robust signed slopes of observed centers, never the predicted endpoint.
+        recent = [p for p in history if t-p[0] <= .20+1e-9]
+        if len(recent) >= 3 and t-recent[0][0] >= .08-1e-9:
+            pairs = [(a, b) for j, b in enumerate(recent) for a in recent[:j]
+                     if b[0]-a[0] >= .04-1e-9]
+            vx, vy = (median((b[k]-a[k])/(b[0]-a[0]) for a, b in pairs) for k in (1, 2))
+            result["plane_speed_mps"] = math.hypot(vx, vy)*scale
+
+        if "forecast" in bird:
+            def offset(point):
+                if not all(map(math.isfinite, point)):
+                    raise ValueError("Invalid forecast coordinates")
+                return ((point[0]-cx)*scale, (point[1]-cy)*scale)
+            dx, dy = offset(bird["forecast"])
+            result.update(forecast_right_m=dx, forecast_down_m=dy, forecast_net_m=math.hypot(dx, dy))
+            if "forecast_path" in bird:
+                result["offsets_m"] = [offset(pt) for pt in bird["forecast_path"]]
+        return result
 
 
 def compute_iou(box_a, box_b) -> float:

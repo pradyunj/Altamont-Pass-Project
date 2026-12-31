@@ -2087,7 +2087,90 @@ def flight_columns(bird, width):
     return [direction, "five positions"] + [value for point in path[:-1] for value in point]
 
 
-def dabois_video(video: Path, weights: Path, output: Path, frames=None, *, flight_paths=False):
+def feet_inches(meters):
+    """Round once to a whole inch so the displayed remainder is never 12."""
+    inches = math.floor(abs(meters) / .0254 + .5)
+    feet, remainder = divmod(inches, 12)
+    return f"{'-' if meters < 0 and inches else ''}{feet} ft {remainder} in"
+
+
+SCALE_FIELDS = (
+    "scale_status", "estimate_text", "assumed_size_cm", "known_depth_m", "focal_px", "span_px", "span_mad_fraction",
+    "meters_per_px", "depth_m", "range_m", "range_ft_in", "plane_speed_mps", "plane_speed_mph",
+    "plane_speed_ft_s", "forecast_net_m", "forecast_net_ft_in", "forecast_right_ft", "forecast_down_ft",
+    "forecast_offsets_ft_in"
+)
+
+
+def scale_columns(camera, estimate):
+    """Offsets are relative to the current center, with right and down positive."""
+    row = dict(estimate, assumed_size_cm=camera.size_cm, known_depth_m=camera.depth_m,
+               focal_px=camera.focal_px)
+    if "range_m" in row:
+        row["range_ft_in"] = feet_inches(row["range_m"])
+    if "plane_speed_mps" in row:
+        row["plane_speed_mph"] = row["plane_speed_mps"] / .44704
+        row["plane_speed_ft_s"] = row["plane_speed_mps"] / .3048
+    if "forecast_net_m" in row:
+        row["forecast_net_ft_in"] = feet_inches(row["forecast_net_m"])
+        row["forecast_right_ft"] = row["forecast_right_m"] / .3048
+        row["forecast_down_ft"] = row["forecast_down_m"] / .3048
+    if "offsets_m" in row:
+        row["forecast_offsets_ft_in"] = json.dumps([
+            [feet_inches(dx), feet_inches(dy)] for dx, dy in row["offsets_m"]])
+    if "range_ft_in" in row:
+        parts = ["Estimated range " + row["range_ft_in"]]
+        if "plane_speed_mph" in row:
+            parts.append(f"across view {row['plane_speed_mph']:.1f} mph")
+        if "forecast_net_ft_in" in row:
+            parts.append("predicted shift in 0.20 s " + row["forecast_net_ft_in"])
+        row["estimate_text"] = ", ".join(parts)
+    return [row.get(k) for k in SCALE_FIELDS]
+
+
+def measure_log(source, output, camera):
+    """Scale an existing DaboisV1 log without loading the detector or the video."""
+    from itertools import groupby
+
+    meter = model.FlightMeasurements(camera)
+    with source.open(newline="") as src:
+        reader = csv.DictReader(src)
+        columns = reader.fieldnames or []
+        required = {"frame", "video_s", "track_id", "x", "y", "width", "height", "forecast_x", "forecast_y"}
+        if not required.issubset(columns) or set(SCALE_FIELDS).intersection(columns):
+            raise ValueError("Expected an unscaled DaboisV1 video CSV")
+        count = scaled = 0
+        with output.open("x", newline="") as dest:
+            writer = csv.writer(dest)
+            writer.writerow(columns + list(SCALE_FIELDS))
+            for _, group in groupby(reader, lambda r: r["frame"]):
+                rows = list(group)
+                birds = []
+                for r in rows:
+                    if not r["track_id"]:
+                        continue
+                    bird = dict(track_id=int(r["track_id"]), bbox=tuple(
+                        float(r[k]) for k in ("x", "y", "width", "height")))
+                    if r["forecast_x"] or r["forecast_y"]:
+                        bird["forecast"] = float(r["forecast_x"]), float(r["forecast_y"])
+                        if r.get("path_mode") == "five positions":
+                            bird["forecast_path"] = [
+                                tuple(float(r[f"forecast_{axis}_{ms}ms"]) for axis in "xy")
+                                for ms in (40, 80, 120, 160)] + [bird["forecast"]]
+                    birds.append(bird)
+                if len({b["track_id"] for b in birds}) != len(birds) or len({r["video_s"] for r in rows}) != 1:
+                    raise ValueError("Inconsistent frame group in input CSV")
+                estimates = meter.measure(float(rows[0]["video_s"]), birds)
+                scaled += sum("range_m" in item for item in estimates)
+                count += len(birds)
+                it = iter(estimates)
+                for r in rows:
+                    extra = scale_columns(camera, next(it)) if r["track_id"] else [""]*len(SCALE_FIELDS)
+                    writer.writerow([r[k] for k in columns] + extra)
+    return dict(boxes=count, scaled_boxes=scaled, focal_px=camera.focal_px)
+
+
+def dabois_video(video: Path, weights: Path, output: Path, frames=None, *, flight_paths=False, scale_options=None):
     """Process a local constant-FPS file in order. Times are video time, not live deadlines."""
     if not video.is_file() or video.suffix.lower() not in (".mov", ".mp4", ".avi"):
         raise ValueError("Expected a local MP4, MOV, or AVI")
@@ -2114,12 +2197,17 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None, *, fligh
             flight = model.DaboisFlight(companion)
         tracker = model.DaboisTracker(fps, frame.shape[1], flight=flight)
         shape = frame.shape
+        camera = model.FlightScale.camera(shape[1], shape[0], **scale_options) if scale_options else None
+        meter = model.FlightMeasurements(camera) if camera else None
+        scaled = 0
         with output.open("x", newline="") as stream:
             log = csv.writer(stream)
             extra = []
             if flight_paths:
                 extra = ["direction", "path_mode"] + [
                     f"forecast_{axis}_{ms}ms" for ms in (40, 80, 120, 160) for axis in "xy"]
+            if meter:
+                extra.extend(SCALE_FIELDS)
             log.writerow(["frame", "video_s", "processing_ms", "track_id", "source", "confidence",
                           "x", "y", "width", "height", "observations", "target_s", "forecast_x", "forecast_y"] + extra)
             while ok:
@@ -2130,18 +2218,23 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None, *, fligh
                 elapsed = (time.perf_counter() - start) * 1000
                 durations.append(elapsed)
                 now = tracker.index / fps
+                measurements = meter.measure(now, birds) if meter else None
                 row = [tracker.index, now, elapsed]
                 if not birds:
                     log.writerow(row + [""] * (11 + len(extra)))
-                for bird in birds:
+                for j, bird in enumerate(birds):
                     seen += 1
+                    fields = flight_columns(bird, shape[1]) if flight_paths else []
+                    if meter:
+                        fields += scale_columns(camera, measurements[j])
+                        scaled += int("range_m" in measurements[j])
                     forecast = [""] * 4
                     if "forecast" in bird:
                         forecasts += 1
                         forecast = [json.dumps(bird["observations"]), now + tracker.lead_seconds,
                                     *bird["forecast"]]
                     log.writerow(row + [bird["track_id"], bird["source"], bird["conf"] or "",
-                                        *bird["bbox"], *forecast] + (flight_columns(bird, shape[1]) if extra else []))
+                                        *bird["bbox"], *forecast] + fields)
                 if frames is not None and len(durations) == frames:
                     break
                 ok, frame = cap.read()
@@ -2149,9 +2242,103 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None, *, fligh
                 raise ValueError("Video ended early, CSV contains a partial replay")
     finally:
         cap.release()
-    return dict(frames=len(durations), fps=fps, boxes=seen, forecasts=forecasts,
+    summary = dict(scaled_boxes=scaled, focal_px=camera.focal_px) if meter else {}
+    return dict(frames=len(durations), fps=fps, boxes=seen, forecasts=forecasts, **summary,
                 predictor="daboisv1-flight" if flight is not None else "optical-flow",
                 p50_ms=float(np.median(durations)), p95_ms=float(np.percentile(durations, 95)))
+
+
+class FlightMeasurementTests(unittest.TestCase):
+    @staticmethod
+    def moving(i, size=20, track=1, speed=100):
+        cx = 500 + i*.04*speed
+        return dict(track_id=track, bbox=(cx-size/2, 300-size/2, size, size),
+                    forecast=(cx+16, 288), forecast_path=[(cx+3.2*k, 300-2.4*k) for k in range(1, 6)])
+
+    def test_single_camera_distance_and_reference_agree(self):
+        field = model.FlightScale.camera(1000, 600, size_cm=40, hfov_deg=90)
+        measured = model.FlightScale.camera(1000, 600, size_cm=40, reference=(50, 5, 50))
+        for cam in (field, measured):
+            np.testing.assert_allclose(cam.position((500, 300), 20), (.02, 10, 10))
+            self.assertAlmostEqual(cam.position((800, 300), 20)[2], math.hypot(10, 6))
+            self.assertAlmostEqual(cam.position((500, 300), 10)[1], 20)
+
+    def test_plane_speed_and_five_offsets(self):
+        cam = model.FlightScale(1000, 600, 500, size_cm=40)
+        meter = model.FlightMeasurements(cam)
+        for i in range(6):
+            bird = self.moving(i)
+            before = json.dumps(bird)
+            row, = meter.measure(i/25, [bird])
+            self.assertEqual(json.dumps(bird), before)
+        self.assertAlmostEqual(row["plane_speed_mps"], 2.)
+        self.assertAlmostEqual(row["forecast_net_m"], .4)
+        np.testing.assert_allclose(row["offsets_m"][-1], [.32, -.24])
+        fields = dict(zip(SCALE_FIELDS, scale_columns(cam, row)))
+        self.assertEqual(fields["forecast_net_ft_in"], "1 ft 4 in")
+        self.assertEqual(fields["range_ft_in"], "32 ft 10 in")
+        self.assertAlmostEqual(fields["plane_speed_mph"], 2/.44704)
+        self.assertLess(fields["forecast_down_ft"], 0)
+        self.assertEqual(len(json.loads(fields["forecast_offsets_ft_in"])), 5)
+
+    def test_units_rounding_and_known_depth(self):
+        self.assertEqual(feet_inches(11.9*.0254), "1 ft 0 in")
+        self.assertEqual(feet_inches(-14*.0254), "-1 ft 2 in")
+        self.assertEqual(feet_inches(-.001), "0 ft 0 in")
+        cam = model.FlightScale(1000, 600, 500, depth_m=20)
+        self.assertEqual(cam.position((500, 300), 10), cam.position((500, 300), 100))
+        self.assertAlmostEqual(cam.position((500, 300), 100)[0], .04)
+
+    def test_independent_tracks_outlier_and_gap(self):
+        meter = model.FlightMeasurements(model.FlightScale(1000, 600, 500, size_cm=40))
+        for i in range(6):
+            a, b = meter.measure(i/25, [self.moving(i, size=90 if i == 2 else 20),
+                                        self.moving(i, size=40, track=2, speed=0)])
+        self.assertAlmostEqual(a["depth_m"], 10)
+        self.assertAlmostEqual(b["depth_m"], 5)
+        self.assertEqual(b["plane_speed_mps"], 0)
+        self.assertIn("variable", a["scale_status"])
+        self.assertEqual(meter.measure(.4, []), [])
+        self.assertFalse(meter.histories)
+        self.assertNotIn("range_m", meter.measure(.5, [self.moving(0)])[0])
+        with self.assertRaises(ValueError):
+            meter.measure(.5, [])
+
+    def test_unsupported_sizes_and_clipping(self):
+        meter = model.FlightMeasurements(model.FlightScale(1000, 600, 500, size_cm=40))
+        for i, size in enumerate([10, 20, 40]):
+            result, = meter.measure(i/25, [self.moving(i, size)])
+        self.assertIn("unstable", result["scale_status"])
+        for t, box in [(.12, (0, 50, 20, 20)), (.16, (30, 50, 7, 4))]:
+            result, = meter.measure(t, [dict(track_id=1, bbox=box)])
+            self.assertNotIn("range_m", result)
+            self.assertFalse(meter.histories)
+
+    def test_reject_invalid_calibration(self):
+        for kw in [dict(), dict(size_cm=-2, hfov_deg=60), dict(size_cm=30, hfov_deg=180),
+                   dict(size_cm=60, reference=(12, 2, 2000)), dict(size_cm=60, reference=(0, 2, 10)),
+                   dict(size_cm=50, depth_m=20, hfov_deg=60), dict(size_cm=20, hfov_deg=60, reference=(1, 1, 1)),
+                   dict(size_cm=60, hfov_deg=math.nan)]:
+            with self.assertRaises(ValueError):
+                model.FlightScale.camera(1000, 600, **kw)
+
+    def test_existing_log_and_exclusive_output(self):
+        with TemporaryDirectory() as tmp:
+            source, dest = (Path(tmp)/name for name in ("source.csv", "measured.csv"))
+            source.write_text("frame,video_s,track_id,x,y,width,height,forecast_x,forecast_y\n"
+                              "0,0,,,,,,,\n1,0.04,1,490,290,20,20,,\n"
+                              "2,0.08,1,494,290,20,20,,\n3,0.12,1,498,290,20,20,524,288\n")
+            cam = model.FlightScale(1000, 600, 500, size_cm=40)
+            self.assertEqual(measure_log(source, dest, cam)["scaled_boxes"], 1)
+            with dest.open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[0]["scale_status"], "")
+            self.assertEqual(rows[-1]["forecast_net_ft_in"], "1 ft 4 in")
+            self.assertEqual(rows[-1]["forecast_offsets_ft_in"], "")
+            saved = dest.read_bytes()
+            with self.assertRaises(FileExistsError):
+                measure_log(source, dest, cam)
+            self.assertEqual(saved, dest.read_bytes())
 
 
 class FlightTests(unittest.TestCase):
@@ -2550,6 +2737,16 @@ def run_cli():
     mode.add_argument("--daboisv1", "--dabois", dest="dabois", type=Path, help="daboisv1 offline tracking, write to a new positional CSV")
     parser.add_argument("--flight-paths", action="store_true",
                         help="add plain-language direction and available 40–160 ms waypoints to the DaboisV1 CSV")
+    mode.add_argument("--measure-log", type=Path, help="convert a saved DaboisV1 CSV without rerunning detection")
+    parser.add_argument("--frame-size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"),
+                        help="original frame dimensions in pixels for --measure-log")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--bird-size-cm", type=float, help="assumed projected length of the longer box side")
+    size.add_argument("--known-depth-m", type=float, help="fixed optical depth in meters instead of size inference")
+    lens = parser.add_mutually_exclusive_group()
+    lens.add_argument("--hfov-deg", type=float, help="horizontal field of view of the recorded frame")
+    lens.add_argument("--reference", type=float, nargs=3, metavar=("WIDTH_CM", "DEPTH_M", "WIDTH_PX"),
+                      help="calibrate focal length from a front-facing reference in the same camera setup")
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("STOCK", "CANDIDATE"),
                       help="compare two source-screened crop JSON reports")
     mode.add_argument("--paced", type=Path, help="clocked replay of a constant-FPS local video")
@@ -2574,6 +2771,25 @@ def run_cli():
     parser.add_argument("--required-lead", type=float)
     args = parser.parse_args()
 
+    options = None
+    if args.frame_size is not None and not args.measure_log:
+        parser.error("--frame-size is only for --measure-log")
+    if args.measure_log or any(v is not None for v in (args.bird_size_cm, args.known_depth_m,
+                                                       args.hfov_deg, args.reference)):
+        if not (args.dabois or args.measure_log) or not args.log:
+            parser.error("Scaling requires --daboisv1 or --measure-log and a new output CSV")
+        if args.bird_size_cm is None and args.known_depth_m is None:
+            parser.error("Choose --bird-size-cm or --known-depth-m")
+        if args.hfov_deg is None and args.reference is None:
+            parser.error("Choose --hfov-deg or --reference")
+        options = dict(size_cm=args.bird_size_cm, depth_m=args.known_depth_m,
+                       hfov_deg=args.hfov_deg, reference=args.reference)
+        if args.measure_log:
+            if not args.frame_size or args.flight_paths:
+                parser.error("--measure-log needs --frame-size WIDTH HEIGHT and uses the saved paths")
+            camera = model.FlightScale.camera(*args.frame_size, **options)
+            print(json.dumps(measure_log(args.measure_log, args.log, camera), indent=2))
+            return
     if args.flight_paths and not args.dabois:
         parser.error("--flight-paths requires --daboisv1 VIDEO")
     if args.sources is not None or args.weight_sha256 is not None:
@@ -2607,7 +2823,7 @@ def run_cli():
         cv2.setNumThreads(0)
         with contextlib.redirect_stdout(sys.stderr):
             result = dabois_video(args.dabois, args.weights or models / "dabois_v1.pt", args.log, args.frames,
-                                  flight_paths=args.flight_paths)
+                                  flight_paths=args.flight_paths, scale_options=options)
         print(json.dumps(result, indent=2, allow_nan=False))
         return
 
