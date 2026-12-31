@@ -20,6 +20,12 @@ Screened replays now report net label matches and unmatched predictions per 100 
 
 83 tests passed. Synthetic counts: one camera gained four matches in 10 calls; another lost one in 90. Pooling gave three net matches and three additional unmatched predictions per 100 calls, hiding the loss on the busier camera. No public video or field results today. Check both rates by camera before choosing a crop policy, then measure wall time separately.
 
+## December 31 — where warning time goes
+
+Review reports now split missed deadlines on timed encounters into current-frame processing and waiting for earlier frames. The no-queue estimate keeps the same detections and removes waiting only. Untimed encounters stay in the source-time totals.
+
+96 tests passed. Synthetic 20 fps replay: a warning at 15 s preceded entry at 16 s. At fixed costs of 40, 50, 51, 55 and 600 ms/frame, serial lead was 0.960, 0.950, 0.649, 0 and 0 seconds. With a 0.5 s requirement, processing alone lost one deadline and backlog lost another. These were scripted costs, not device timings, public video or field evidence. Next compare measured serial and latest-frame replay on the same reviewed clips; dropping frames may also change tracking.
+
 ## Next
 
 1. Verify private checkpoint hashes and training manifests. On unseen development cameras compare stock and candidate weights with full, compact and selective crops. Separate missed coverage from missed enclosed birds.
