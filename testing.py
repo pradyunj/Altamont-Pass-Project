@@ -175,7 +175,7 @@ def score(rows, entry: float = None, track: int = None) -> dict:
     if track is not None and track < 1:
         raise ValueError("Track IDs start at 1")
 
-    last = first = timed = delivered = None
+    last = first = timed = delivered = immediate = None
     active = other = False
     starts, ready = 0, 0.0
 
@@ -208,6 +208,8 @@ def score(rows, entry: float = None, track: int = None) -> dict:
         if entry is not None and t < entry and _meets_lead(config.TTC_CRITICAL_S, entry - t):
             if first is None and track in ids:
                 first, delivered = t, (ready if timed else None)
+                if timed:
+                    immediate = t + cost / 1000.0
             other |= bool(ids - {track})
 
     if not last or (entry is not None and entry > last):
@@ -217,6 +219,7 @@ def score(rows, entry: float = None, track: int = None) -> dict:
     return {
         "missed": first is None,
         "lead_seconds": 0 if first is None else entry - first,
+        "no_queue_lead_s": max(0.0, entry - immediate) if immediate is not None else (0.0 if timed else None),
         "serial_lead_s": max(0.0, entry - delivered) if delivered is not None else (0.0 if timed else None),
         "other_track_warned": other,
         "available_history_seconds": min(entry, config.TTC_CRITICAL_S),
@@ -262,7 +265,9 @@ def review_batch(manifest: Path, required_lead: float) -> dict:
                 res = score(entries, entry, int(row["track_id"]) if row["track_id"] else None)
                 totals["encounters"] += 1
                 if res["serial_lead_s"] is not None:
-                    totals["serial"].append(res["serial_lead_s"])
+                    # Compare identical encounters even when other logs have no timing.
+                    totals["serial"].append(tuple(_meets_lead(res[k], required_lead)
+                                                  for k in ("lead_seconds", "no_queue_lead_s", "serial_lead_s")))
                 if res["missed"]:
                     totals["misses"] += 1
                 else:
@@ -283,9 +288,13 @@ def review_batch(manifest: Path, required_lead: float) -> dict:
         leads = [x for v in values for x in v["leads"]]
         serial = [x for v in values for x in v["serial"]]
         on_time = entries - misses - late
+        source, immediate, delivered = (map(sum, zip(*serial)) if serial else (0, 0, 0))
         return {
             "serial_timed_encounters": len(serial),
-            "serial_on_time": sum(_meets_lead(t, required_lead) for t in serial) if entries and len(serial) == entries else None,
+            "serial_on_time": delivered if entries and len(serial) == entries else None,
+            "timed_deadlines": dict(source_on_time=source, lost_to_processing=source - immediate,
+                                    lost_to_queue=immediate - delivered, delivered_on_time=delivered)
+                               if serial else None,
             "quiet_hours": quiet / 3600.0, "false_starts": starts,
             "false_starts_per_hour": 3600.0 * starts / quiet if quiet else None,
             "encounters": entries, "misses": misses, "late": late, "on_time": on_time,
@@ -2028,6 +2037,24 @@ class WarningTests(unittest.TestCase):
                 )
                 res = review_batch(manifest, required)["pooled"]
                 self.assertEqual((res["on_time"], res["serial_on_time"]), (expected, expected))
+
+    def test_deadlines_separate_processing_from_queue_on_timed_subset(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            manifest = folder / "review.csv"
+            lines = ["clip,site_day,log,kind,end_s,entry_s,track_id"]
+            for i, (prior, cost) in enumerate([(0, 500), (0, 501), (15001, 500), (0, None)]):
+                lines.append(f"{i},a,{i}.csv,entry,16,16,1")
+                data = ["frame,time_s,curtailing,threat_ids", "1,0,0,", "2,15,1,1", "3,16,0,"]
+                if cost is not None:
+                    data = [f"{row},{ms}" for row, ms in zip(data, ("process_ms", prior, cost, 0))]
+                (folder / f"{i}.csv").write_text("\n".join(data))
+            manifest.write_text("\n".join(lines))
+            result = review_batch(manifest, 0.5)["pooled"]
+            self.assertEqual(result["on_time"], 4)
+            self.assertIsNone(result["serial_on_time"])
+            self.assertEqual(result["timed_deadlines"], dict(source_on_time=3, lost_to_processing=1,
+                                                             lost_to_queue=1, delivered_on_time=1))
 
     def test_serial_backlog_and_warning_attribution(self):
         rows = self.rows("", "", "1", "", "")
