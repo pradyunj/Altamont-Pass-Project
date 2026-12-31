@@ -246,11 +246,13 @@ class _Evidence:
 class DaboisFlight:
     """Per-video patch classifier, localizer and 0.20 s trajectory models."""
 
-    checksum = "471b9d239dbd02509293093e9d79f80b4d0a419b581513e1dfdf90b61dd32256"
+    checksum = "fec3be013a5433b9b2661c3bb9b9329383f2f8f44a6f8ab34671ad8845300676"
+    endpoint_checksum = "471b9d239dbd02509293093e9d79f80b4d0a419b581513e1dfdf90b61dd32256"
     patch_checksum = "218f611fa83154b3393acf67efcbc3eddb9baf47fc20e578d1cbdfa59e3e99f8"
     previous_checksum = "76aa3bd443ea8f98a6ac90925ef465786ac72e49ebcd9ff498a6df609873413b"
     residual = None
     trajectory = None
+    path_heads = None
 
     def __init__(self, path):
         import hashlib
@@ -258,7 +260,8 @@ class DaboisFlight:
         from pathlib import Path
 
         data = Path(path).read_bytes()
-        if hashlib.sha256(data).hexdigest() not in (self.checksum, self.patch_checksum, self.previous_checksum):
+        if hashlib.sha256(data).hexdigest() not in (self.checksum, self.endpoint_checksum,
+                                               self.patch_checksum, self.previous_checksum):
             raise ValueError("Unexpected daboisv1 flight weights")
         import torch
         from torch import nn
@@ -272,7 +275,8 @@ class DaboisFlight:
         self.chips = nn.Sequential(*layers).eval().to(memory_format=torch.channels_last)
         self.chips.load_state_dict(params["chips"])
         self.residual = params.get("residual")
-        self.trajectory = params.get("trajectory")
+        self.path_heads = params.get("path_heads")
+        self.trajectory = params.get("trajectory", self.path_heads)
         self.centers = [t.numpy() for t in params["centers"]]
         self.motion = [t.numpy() for t in params["motion"]]
         self.frames = deque(maxlen=8)
@@ -529,20 +533,62 @@ class DaboisFlight:
             return (np.maximum(left, 0) + np.minimum(right, bounds))/2
         return projected
 
-    def _trajectory_endpoint(self, features, body, xy, wh, v, unit, sign, base, fps, scale):
+    def _trajectory_endpoint(self, features, body, xy, wh, v, unit, sign, base, fps, scale,
+                             *, estimates=None):
+        """Estimate an endpoint, plus intermediate positions when the weights support them."""
         step = v*(25/fps)
         center = body.mean(axis=0) + 1.5*step
-        side = np.clip(wh.max(axis=1).mean(), 14., 96.) * scale
-        x = self._flight_patches(center*scale, step*scale, side)
+        span = np.clip(wh.max(axis=1).mean(), 14., 96.)
+        x = self._flight_patches(center*scale, step*scale, span*scale)
         if sign[0] < 0:
             x = x[:, :, ::-1]
-        # Four wide models refine the initial fit. Three close models refine
-        # straight-line travel. Give each set the same weight.
-        batch = np.concatenate([x[:8]]*4 + [x[8:]]*3)
-        offset = self._ensemble(self.trajectory, batch, features)*sign*unit
-        wide = base + offset[:4].mean(axis=0)
-        near = xy[-1] + 5*v + offset[4:].mean(axis=0)
-        return (wide+near)/2
+        patches = [x[:8]]*4 + [x[8:]]*3
+        if self.path_heads is None:
+            offset = self._ensemble(self.trajectory, np.concatenate(patches), features)*sign*unit
+            wide = base + offset[:4].mean(axis=0)
+            near = xy[-1] + 5*v + offset[4:].mean(axis=0)
+            return (wide+near)/2
+
+        # Reuse the wide views for three motion models trained with perturbed
+        # crop alignment. Each network outputs five positions in video time.
+        speed = math.hypot(*v)
+        values = np.tile(features, (10, 1))
+        values[7:, :7] = np.clip(np.r_[v*sign/25, v*sign/max(4., speed),
+                                      speed/span, span/45, speed/25], -3, 3)
+        z = self._ensemble(self.path_heads, np.concatenate(patches + [x[:8]]*3), values)
+        delta = z.reshape(10, 5, 2)*sign
+        steps = np.arange(1, 6)[:, None]
+        wide = xy[-1] + (base-xy[-1])*(steps/5) + delta[:4].mean(axis=0)*unit
+        near = xy[-1] + v*steps + delta[4:7].mean(axis=0)*unit
+        path = (wide+near)/2
+        drift = center + v*steps + delta[7:].mean(axis=0)*np.clip(.62*span+.65*speed, 14., 90.)
+        if estimates is not None:
+            estimates.extend([path, drift])
+        return path[-1]
+
+    @staticmethod
+    def _refine_path(path, drift, start, forecast, velocity, span):
+        """Correct lateral drift more than forward travel, then join the path to the endpoint."""
+        speed = math.hypot(*velocity)
+        direction = velocity/speed
+        delta = drift[-1]-forecast
+        lateral = delta - .5*direction*(delta @ direction)
+        strength = (2/3)*np.clip((span-24)/26, 0., 1.)
+        result = forecast + strength*lateral + np.clip((span-40)/20, 0., .22)*(path[-1]-forecast)
+
+        # Correct systematic undershoot in slow starts and fast passes.
+        distance = math.dist(start, result)
+        lift = 6*np.clip((12-speed)/5, 0., 1.)*np.clip((distance-16)/10, 0., 1.)
+        result += (result-start)*(lift/max(1., distance))
+        result += direction*np.clip((speed-15)*.25, 0., 8.)
+        return result
+
+    @staticmethod
+    def _join_path(path, drift, endpoint):
+        # Favor direct short-term estimates early. Increase the endpoint
+        # correction smoothly until the last waypoint matches the forecast.
+        combined = (path+drift)*.5
+        return combined + (endpoint-combined[-1])*(np.arange(1, 6)[:, None]/5)**2
 
     @staticmethod
     def _flight_features(points, times, xy, wh, body, flow, forecast, scale):
@@ -582,7 +628,7 @@ class DaboisFlight:
         patches = np.tile(x, (5, 1, 1))
         return self._ensemble(self.residual, patches, features).mean(0)*sign*unit
 
-    def predict(self, points, fps, scale, flow_offset):
+    def predict(self, points, fps, scale, flow_offset, *, waypoints=None):
         """Two complementary fits: registered centers and learned body motion."""
         # Work in 1280-wide, 25 Hz reference units. Gaps use elapsed video time.
         last = points[-1]
@@ -651,12 +697,20 @@ class DaboisFlight:
         if (self.trajectory is not None and distance > 16 and len(self.frames) == 8
                 and 24 <= fps <= 30 and points[-1].frame - points[0].frame == 3
                 and math.hypot(*velocity) > .65):
-            endpoint = self._trajectory_endpoint(features, body, xy, wh, velocity, unit, sign, base, fps, scale)
+            estimates = []
+            endpoint = self._trajectory_endpoint(features, body, xy, wh, velocity, unit, sign,
+                                                 base, fps, scale, estimates=estimates)
             # Large birds benefit more from the local patch fit.
             weight = min(1., (distance-16)/24)*min(1., (40/min(span, 96.))**2)
             forecast += weight*(endpoint-forecast)
             bounds = np.array(self.frames[-1].shape[::-1])/scale
+            if estimates:
+                forecast = self._refine_path(*estimates, xy[-1], forecast, velocity, span)
             forecast = self._visible_center(forecast, wh[-1], bounds)
+            if estimates and waypoints is not None:
+                path = self._join_path(*estimates, forecast)
+                waypoints.extend(tuple(map(float, pt*scale)) for pt in path[:-1])
+                waypoints.append(tuple(map(float, forecast*scale)))
         return tuple(float(x) for x in forecast*scale)
 
 
@@ -923,7 +977,11 @@ class DaboisTracker:
                 lead = self.fps * self.lead_seconds
                 if self.flight is not None and len(recent) >= 4:
                     points = recent[-4:]
-                    bird["forecast"] = self.flight.predict(points, self.fps, self.scale, self._flow_offset)
+                    path = []
+                    bird["forecast"] = self.flight.predict(points, self.fps, self.scale,
+                                                           self._flow_offset, waypoints=path)
+                    if path:
+                        bird["forecast_path"] = tuple(path)
                 else:
                     (vx, vy), points = self._forecast_velocity(recent[-5:])
                     bird["forecast"] = (last.x + vx * lead, last.y + vy * lead)

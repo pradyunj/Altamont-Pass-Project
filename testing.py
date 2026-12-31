@@ -2066,7 +2066,28 @@ def dabois_photo(image: Path, weights: Path):
             for bird in birds if bird["conf"] > .45]
 
 
-def dabois_video(video: Path, weights: Path, output: Path, frames=None):
+def flight_columns(bird, width):
+    """Optional human-readable direction and sampled image positions in video time."""
+    path = bird.get("forecast_path")
+    if "forecast" not in bird:
+        return ["Waiting for more observations", "none"] + [""]*8
+    x, y = model.bbox_center(bird["bbox"])
+    u, v = bird["forecast"]
+    dx, dy = u-x, v-y
+    distance = math.hypot(dx, dy)
+    if distance < 16*width/1280:
+        direction = "Little movement expected"
+    else:
+        names = ("right", "down and right", "down", "down and left",
+                 "left", "up and left", "up", "up and right")
+        index = math.floor(math.atan2(dy, dx)*4/math.pi + .5) % 8
+        direction = f"About {round(distance)} pixels {names[index]} in 0.20 seconds"
+    if path is None:
+        return [direction, "endpoint only"] + [""]*8
+    return [direction, "five positions"] + [value for point in path[:-1] for value in point]
+
+
+def dabois_video(video: Path, weights: Path, output: Path, frames=None, *, flight_paths=False):
     """Process a local constant-FPS file in order. Times are video time, not live deadlines."""
     if not video.is_file() or video.suffix.lower() not in (".mov", ".mp4", ".avi"):
         raise ValueError("Expected a local MP4, MOV, or AVI")
@@ -2095,8 +2116,12 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None):
         shape = frame.shape
         with output.open("x", newline="") as stream:
             log = csv.writer(stream)
+            extra = []
+            if flight_paths:
+                extra = ["direction", "path_mode"] + [
+                    f"forecast_{axis}_{ms}ms" for ms in (40, 80, 120, 160) for axis in "xy"]
             log.writerow(["frame", "video_s", "processing_ms", "track_id", "source", "confidence",
-                          "x", "y", "width", "height", "observations", "target_s", "forecast_x", "forecast_y"])
+                          "x", "y", "width", "height", "observations", "target_s", "forecast_x", "forecast_y"] + extra)
             while ok:
                 if frame.shape != shape:
                     raise ValueError("Frame dimensions changed during replay")
@@ -2107,7 +2132,7 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None):
                 now = tracker.index / fps
                 row = [tracker.index, now, elapsed]
                 if not birds:
-                    log.writerow(row + [""] * 11)
+                    log.writerow(row + [""] * (11 + len(extra)))
                 for bird in birds:
                     seen += 1
                     forecast = [""] * 4
@@ -2116,7 +2141,7 @@ def dabois_video(video: Path, weights: Path, output: Path, frames=None):
                         forecast = [json.dumps(bird["observations"]), now + tracker.lead_seconds,
                                     *bird["forecast"]]
                     log.writerow(row + [bird["track_id"], bird["source"], bird["conf"] or "",
-                                        *bird["bbox"], *forecast])
+                                        *bird["bbox"], *forecast] + (flight_columns(bird, shape[1]) if extra else []))
                 if frames is not None and len(durations) == frames:
                     break
                 ok, frame = cap.read()
@@ -2289,6 +2314,78 @@ class FlightTests(unittest.TestCase):
             np.testing.assert_allclose(center(np.array(point), wh, bounds), expected)
 
 
+    def test_waypoints_end_at_endpoint_and_use_all_five_times(self):
+        head = self.engine()
+        head.trajectory = object()
+        head.frames.extend([np.zeros((240, 360), np.uint8)] * 8)
+        points = [self.point(i, 80+14*i) for i in range(4)]
+        path = np.array([[136., 80.], [150., 75.], [164., 71.], [178., 74.], [192., 80.]])
+
+        def estimate(*args, estimates):
+            estimates.extend([path, path])
+            return path[-1]
+
+        samples = []
+        with patch.object(head, "_trajectory_endpoint", side_effect=estimate):
+            end = head.predict(points, 25, 1., lambda *_: None, waypoints=samples)
+        np.testing.assert_allclose(samples, path)
+        self.assertEqual(samples[-1], end)
+
+    def test_no_path_from_a_gap_or_stationary_target(self):
+        head = self.engine()
+        head.trajectory = object()
+        head.frames.extend([np.zeros((240, 360), np.uint8)] * 8)
+        for times, step in [([0, 1, 2, 3], 0), ([0, 1, 2, 4], 12)]:
+            samples = []
+            head.predict([self.point(i, 80+step*i) for i in times], 25, 1.,
+                         lambda *_: None, waypoints=samples)
+            self.assertEqual(samples, [])
+
+    def test_path_join_preserves_endpoint_and_does_not_mutate_estimates(self):
+        path = np.ones((5, 2))
+        drift = np.zeros((5, 2))
+        joined = model.DaboisFlight._join_path(path, drift, np.array([25.5, .5]))
+        np.testing.assert_allclose(joined[:, 0], [1.5, 4.5, 9.5, 16.5, 25.5])
+        np.testing.assert_allclose(path, 1.)
+        np.testing.assert_allclose(drift, 0.)
+
+    def test_flight_path_plain_language_and_missing_values(self):
+        bird = dict(bbox=(20, 10, 20, 20))
+        self.assertEqual(flight_columns(bird, 1280)[1:], ["none"] + [""]*8)
+        bird["forecast"] = (70., -20.)
+        cols = flight_columns(bird, 1280)
+        self.assertIn("up and right", cols[0])
+        self.assertEqual(cols[1:], ["endpoint only"] + [""]*8)
+        bird["forecast_path"] = [(30+8*i, 20-8*i) for i in range(1, 6)]
+        self.assertEqual(flight_columns(bird, 1280)[1:], ["five positions", 38, 12, 46, 4, 54, -4, 62, -12])
+        self.assertEqual(flight_columns(dict(bbox=(0, 0, 2, 2), forecast=(6, 1)), 640)[0],
+                         "Little movement expected")
+
+    def test_flight_csv_optional_fields(self):
+        with TemporaryDirectory() as tmp:
+            video = Path(tmp)/"clip.mp4"
+            video.touch()
+            frame = np.zeros((80, 160, 3), np.uint8)
+            cap = Mock()
+            cap.get.side_effect = [25, 2]
+            cap.read.side_effect = [(True, frame), (True, frame), (False, None)]
+            bird = dict(bbox=(0, 0, 10, 10), track_id=1, conf=.8, source="detector",
+                        observations=[0, 1, 2, 3], forecast=(55., 5.),
+                        forecast_path=[(15.+10*i, 5.) for i in range(5)])
+            output = Path(tmp)/"path.csv"
+            with patch(__name__ + "._load_detector", return_value=(Mock(), False)), \
+                    patch.object(cv2, "VideoCapture", return_value=cap), \
+                    patch.object(model.DaboisTracker, "process", side_effect=[[], [bird]]):
+                dabois_video(video, Path("test.pt"), output, flight_paths=True)
+            with output.open() as stream:
+                empty, found = list(csv.DictReader(stream))
+            self.assertEqual((len(empty), len(found)), (24, 24))
+            self.assertEqual(empty["path_mode"], "")
+            self.assertEqual(found["path_mode"], "five positions")
+            self.assertEqual(float(found["forecast_x_160ms"]), 45.)
+            self.assertEqual(float(found["forecast_x"]), 55.)
+
+
 class DaboisTests(unittest.TestCase):
     @staticmethod
     def bird(x, confidence=.8):
@@ -2451,6 +2548,8 @@ def run_cli():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--daboisv1-photo", "--dabois-photo", dest="dabois_photo", type=Path, help="daboisv1 conservative still-photo mode")
     mode.add_argument("--daboisv1", "--dabois", dest="dabois", type=Path, help="daboisv1 offline tracking, write to a new positional CSV")
+    parser.add_argument("--flight-paths", action="store_true",
+                        help="add plain-language direction and available 40–160 ms waypoints to the DaboisV1 CSV")
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("STOCK", "CANDIDATE"),
                       help="compare two source-screened crop JSON reports")
     mode.add_argument("--paced", type=Path, help="clocked replay of a constant-FPS local video")
@@ -2475,6 +2574,8 @@ def run_cli():
     parser.add_argument("--required-lead", type=float)
     args = parser.parse_args()
 
+    if args.flight_paths and not args.dabois:
+        parser.error("--flight-paths requires --daboisv1 VIDEO")
     if args.sources is not None or args.weight_sha256 is not None:
         if not (args.crops and args.weights and args.sources and args.weight_sha256):
             parser.error("Screening requires --crops --weights --sources --weight-sha256")
@@ -2505,7 +2606,8 @@ def run_cli():
             parser.error("--dabois uses a fixed tracker and 0.20 second forecast")
         cv2.setNumThreads(0)
         with contextlib.redirect_stdout(sys.stderr):
-            result = dabois_video(args.dabois, args.weights or models / "dabois_v1.pt", args.log, args.frames)
+            result = dabois_video(args.dabois, args.weights or models / "dabois_v1.pt", args.log, args.frames,
+                                  flight_paths=args.flight_paths)
         print(json.dumps(result, indent=2, allow_nan=False))
         return
 
