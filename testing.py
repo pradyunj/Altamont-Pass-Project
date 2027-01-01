@@ -167,6 +167,17 @@ def _meets_lead(seconds: float, minimum: float) -> bool:
     return seconds > 0 and (seconds >= minimum or math.isclose(seconds, minimum, rel_tol=0.0, abs_tol=1e-9))
 
 
+def quiet_metrics(seconds, starts, active_seconds):
+    """Time-weighted warning burden; zero-event bound assumes a constant Poisson rate."""
+    hours = seconds / 3600
+    return {
+        "false_warning_seconds": active_seconds,
+        "false_warning_fraction": active_seconds / seconds if seconds else None,
+        "false_starts_per_hour": starts / hours if hours else None,
+        "zero_start_poisson_upper_95_per_hour": -math.log(0.05) / hours if hours and not starts else None,
+    }
+
+
 def score(rows, entry: float = None, track: int = None) -> dict:
     if entry is None and track is not None:
         raise ValueError("Quiet clips cannot specify an entry track")
@@ -177,6 +188,7 @@ def score(rows, entry: float = None, track: int = None) -> dict:
 
     last = first = timed = delivered = immediate = None
     active = other = False
+    active_seconds = 0.0
     starts, ready = 0, 0.0
 
     for number, row in enumerate(rows, 1):
@@ -185,6 +197,9 @@ def score(rows, entry: float = None, track: int = None) -> dict:
             raise ValueError("Expected consecutive frames and finite timestamps")
         if (last is None and t != 0) or (last is not None and t <= last):
             raise ValueError("Video time must start at zero and strictly increase")
+        # Hold each warning state until the next sample, never beyond the log.
+        if active:
+            active_seconds += t - last
         last = t
 
         has_time = "process_ms" in row
@@ -215,7 +230,9 @@ def score(rows, entry: float = None, track: int = None) -> dict:
     if not last or (entry is not None and entry > last):
         raise ValueError("Telemetry does not cover the scored interval")
     if entry is None:
-        return {"quiet_seconds": last, "false_starts": starts, "starts_per_hour": 3600.0 * starts / last}
+        metrics = quiet_metrics(last, starts, active_seconds)
+        return dict(metrics, quiet_seconds=last, false_starts=starts,
+                    starts_per_hour=metrics["false_starts_per_hour"])
     return {
         "missed": first is None,
         "lead_seconds": 0 if first is None else entry - first,
@@ -249,7 +266,7 @@ def review_batch(manifest: Path, required_lead: float) -> dict:
                 raise ValueError("Telemetry end time does not match manifest")
 
             totals = groups.setdefault(group, {
-                "quiet_seconds": 0.0, "false_starts": 0, "encounters": 0,
+                "quiet_seconds": 0.0, "false_warning_seconds": 0.0, "false_starts": 0, "encounters": 0,
                 "misses": 0, "late": 0, "leads": [], "serial": [],
             })
             if row["kind"] == "quiet":
@@ -258,6 +275,7 @@ def review_batch(manifest: Path, required_lead: float) -> dict:
                 res = score(entries)
                 totals["quiet_seconds"] += res["quiet_seconds"]
                 totals["false_starts"] += res["false_starts"]
+                totals["false_warning_seconds"] += res["false_warning_seconds"]
             elif row["kind"] == "entry":
                 entry = float(row["entry_s"])
                 if entry < config.TTC_CRITICAL_S:
@@ -296,7 +314,7 @@ def review_batch(manifest: Path, required_lead: float) -> dict:
                                     lost_to_queue=immediate - delivered, delivered_on_time=delivered)
                                if serial else None,
             "quiet_hours": quiet / 3600.0, "false_starts": starts,
-            "false_starts_per_hour": 3600.0 * starts / quiet if quiet else None,
+            **quiet_metrics(quiet, starts, sum(v["false_warning_seconds"] for v in values)),
             "encounters": entries, "misses": misses, "late": late, "on_time": on_time,
             "on_time_fraction": on_time / entries if entries else None,
             "median_detected_lead_s": median(leads) if leads else None,
@@ -2006,6 +2024,22 @@ class WarningTests(unittest.TestCase):
             for i, s in enumerate(states)
         ]
 
+    def test_warning_duration_uses_timestamps_and_stops_at_end(self):
+        rows = self.rows("1", "-", "", "2")
+        for row, t in zip(rows, [0, 0.2, 3, 12]):
+            row["time_s"] = t
+        result = score(rows)
+        self.assertEqual(result["false_starts"], 2)
+        self.assertAlmostEqual(result["false_warning_fraction"], 0.25)
+        self.assertIsNone(result["zero_start_poisson_upper_95_per_hour"])
+
+    def test_zero_starts_need_exposure(self):
+        key = "zero_start_poisson_upper_95_per_hour"
+        self.assertIsNone(quiet_metrics(0, 0, 0)[key])
+        rows = self.rows("", "")
+        rows[-1]["time_s"] = 3600
+        self.assertAlmostEqual(score(rows)[key], 2.995732, places=6)
+
     def test_review_batch_and_decimal_lead_thresholds(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -2029,6 +2063,7 @@ class WarningTests(unittest.TestCase):
             pooled = review_batch(manifest, 5)["pooled"]
             self.assertEqual((pooled["encounters"], pooled["misses"], pooled["late"], pooled["on_time"]), (3, 1, 1, 1))
             self.assertEqual(pooled["false_starts_per_hour"], 1440)
+            self.assertAlmostEqual(pooled["false_warning_fraction"], 0.6)
 
             manifest.write_text("clip,site_day,log,kind,end_s,entry_s,track_id\na,station,run.csv,entry,16,15.2,1\n")
             for t, required, expected in ((15.1, 0.1, 1), (15.100001, 0.1, 0), (15.2, 1e-10, 0)):
