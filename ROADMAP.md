@@ -26,6 +26,12 @@ Review reports now split missed deadlines on timed encounters into current-frame
 
 96 tests passed. Synthetic 20 fps replay: a warning at 15 s preceded entry at 16 s. At fixed costs of 40, 50, 51, 55 and 600 ms/frame, serial lead was 0.960, 0.950, 0.649, 0 and 0 seconds. With a 0.5 s requirement, processing alone lost one deadline and backlog lost another. These were scripted costs, not device timings, public video or field evidence. Next compare measured serial and latest-frame replay on the same reviewed clips; dropping frames may also change tracking.
 
+## January 1 — false warning duration and quiet exposure
+
+98 tests passed. Synthetic one-hour logs each had one false start, but warning time was 1 second (0.028%) versus 900 seconds (25%). Quiet reviews now count active seconds through the next timestamp, including holds, stopping at the last sample. Use continuous reviewed clips; each clip starts independently.
+
+With zero starts in 0.25, 1 and 30 synthetic hours, one-sided 95% upper bounds were 11.98, 3.00 and 0.100 starts/hour. This assumes independent events at a constant Poisson rate. Compare site-days separately when clutter clusters. No public video or field rate measured. Next collect continuous reviewed quiet time across cameras and weather, reporting both duration and frequency.
+
 ## Next
 
 1. Verify private checkpoint hashes and training manifests. On unseen development cameras compare stock and candidate weights with full, compact and selective crops. Separate missed coverage from missed enclosed birds.
